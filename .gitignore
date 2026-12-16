@@ -33,6 +33,7 @@ examples/run*
 examples/plots/
 */ice_data
 */isostasy_data
+*/fesmdata
 
 .DS_Store
 yelmo.nc

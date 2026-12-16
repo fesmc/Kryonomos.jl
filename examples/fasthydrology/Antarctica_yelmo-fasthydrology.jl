@@ -61,8 +61,9 @@ const YELMO_BASINS_FILE  = joinpath(DATA_DIR, "ANT-32KM_BASINS-nasa.nc")
 const YELMO_TOPO_FILE    = joinpath(DATA_DIR, "ANT-32KM_TOPO-BedMachine.nc")
 
 # Yelmo works in year-based units (velocities in m/yr, ATT in Pa^-3 yr^-1) while FastHydrology
-# (and Shakti) work in SI/second-based units, so every field crossing the coupling needs
-# perYear2perSecond. RHO_I and L_ICE are Yelmo's (&phys rho_ice, L_ice) and are passed to K24 and
+# (and Shakti) work in SI/second-based units, so every field crossing the coupling is converted:
+# K24/HAB with FastHydrology's perYear2perSecond (365.25 d year), Shakti with Yelmo's own sec_year
+# (365.2422 d, SEC_YEAR in shakti_coupling.jl, the year Fortran converts C_frz back with). RHO_I and L_ICE are Yelmo's (&phys rho_ice, L_ice) and are passed to K24 and
 # Shakti too, so all three convert between ice, water and heat the same way.
 const RHO_I = 910.0
 const RHO_W = 1000.0
@@ -107,8 +108,13 @@ end
 # everything it alone feeds are dry), and freeze_on_capacity! hands Yelmo exactly that absorbed inflow, which
 # it freezes in the same step. The latent heat in their lagged q_T is then irrelevant to K24.
 const K24_COLD_ABSORB = (v = get(ENV, "K24_COLD_ABSORB", "none"); v == "none" ? nothing : parse(Float64, v))
+# STALE since yelmo 10634c9: Yelmo no longer has a fixed cold-base tolerance (cap_cold_tol is gone); a cold
+# base is held at T_pmp only if the water also supplies the sensible heat to warm it within the step. The
+# pass-through band below still assumes the old 0.01 K test, so leave K24_COLD_ABSORB unset until it is
+# re-derived against the new rule.
+K24_COLD_ABSORB === nothing || @warn "K24_COLD_ABSORB assumes Yelmo's removed cap_cold_tol test (yelmo 10634c9): not re-derived"
 const K24_ABSORB_QT   = 1.0e3   # [W/m^2] excess of q_T over G at absorbing cells (~100 m/yr of freezing)
-# Yelmo's own cold-base test (ytherm cap_cold_tol, 0.01 K). With K24_COLD_ABSORB above it, the slightly cold cells
+# Yelmo's former cold-base test (ytherm cap_cold_tol, 0.01 K; removed in 10634c9). With K24_COLD_ABSORB above it, the slightly cold cells
 # in between (-K24_COLD_ABSORB <= T'_b < -YELMO_COLD_TOL; sub-grid temperate patches) pass their water on: K24 routes
 # it through, and Yelmo is handed no capacity there (C_frz = 0), so its flux branch freezes nothing and no water is
 # removed twice. Freeze-on still happens once, in the step the water arrives, at the clearly cold cells.
@@ -190,44 +196,11 @@ _push_exchange!(yelmo; kwargs...) = BACKEND == "mirror" ? Yelmo.yelmo_set_hydrol
 const DT_YR       = 2.0
 const TIME_END_YR = 4.0
 
-# Shakti is a genuinely prognostic hydrology model with its own stable timestep (its author runs
-# it uncoupled at 1-3 hours) -- coupling it at DT_YR (2 *years*) as if it were steady-state like
-# K24/HAB is what caused the instability seen validating this script under YelmoMirror (beta
-# collapsing to zero, thermal NaN by ~t=6.8yr, on the Greenland companion script). Fixed by
-# decoupling Shaktis own DT_YR/TIME_END_YR: ice flow evolves at the same cadence Shakti steps at
-# (dt_ice = dt_hydro), rather than holding ice fixed over a multi-year Shakti step or sub-cycling
-# Shakti under a fixed ice state -- both were options; this one doubles as a real test of the
-# coupling at Shaktis native timescale, at the cost of a much shorter total run than the K24/HAB
-# branches (a full 40yr run at 1-3 hours/step is 100k+ steps, impractical here).
-const DT_SHAKTI_HOURS     = get(ENV, "DT_SHAKTI_HOURS", "2.0")
-const DT_SHAKTI_YR        = parse(Float64, DT_SHAKTI_HOURS) / (24.0 * 365.25)
-# Yelmo is advanced (and exchanges fields with Shakti) only every DT_YELMO_YR, not every Shakti
-# step: each YelmoMirror step! syncs every field both ways, and its ice state changes on that
-# timescale anyway. Shakti keeps stepping at DT_SHAKTI_HOURS in between.
-# Default 0.02 yr: the Shakti N -> Yelmo friction -> melt -> N loop is a 2-step cycle at 0.1 yr and
-# damped at 0.05 yr (GrIS16 from the K24 spin-up); at 0.02 yr it is gone without any relaxation of N.
-const DT_YELMO_YR         = parse(Float64, get(ENV, "DT_YELMO_YR", "0.02"))
-# Shakti linear solver: "cholesky" (CPU) or "cg_mf" (matrix-free Jacobi CG; with Shakti's CUDA
-# backend this was the fastest on ice-sheet grids, ~20x CPU Cholesky on Greenland 16 km).
-const SHAKTI_SOLVER       = get(ENV, "SHAKTI_SOLVER", "cholesky")
-const TIME_END_SHAKTI_DAYS = get(ENV, "TIME_END_SHAKTI_DAYS", "5.0")
-const TIME_END_SHAKTI_YR  = parse(Float64, TIME_END_SHAKTI_DAYS) / 365.25
-
-# Whether the Shakti coupling additionally tracks a dynamic frozen bed, and if so at what
-# threshold: `nothing` (default) disables it entirely -- Shakti's mask stays exactly as
-# build_hydrology_sim_Shakti's own one-time GROUNDED/OCEAN/LAND/OTHER_BASIN classification set it,
-# matching every existing run exactly. A `Float64` enables it and is Shakti's `T_freeze` (K): every
-# couple_step! reclassifies grounded cells between GROUNDED and FROZEN_BED from Yelmo's live basal
-# temperature relative to pressure melting (`yelmo.thrm.T_prime_b`, K) via `update_frozen_bed!`
-# below -- a GROUNDED cell freezes once `T_prime_b < FROZEN_BED_THRESHOLD`, a FROZEN_BED cell thaws
-# once `T_prime_b >= FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS`, and in between it keeps its
-# state (the hysteresis band stops a cell sitting at the threshold from flipping every step).
-# Both values are handed to Shakti's ModelParameters (`T_freeze`/`T_hysteresis`) in
-# build_hydrology_sim_Shakti; the freezing itself is `Shakti.update_frozen_mask!`.
-# K24/HAB have no FROZEN_BED concept, so this is ignored on those branches even if set.
-const FROZEN_BED_THRESHOLD  = (v = get(ENV, "FROZEN_BED_THRESHOLD", "none"); v == "none" ? nothing : parse(Float64, v)) # K of T_prime_b, e.g. -1.0 (Yelmo bmb cutoff) to opt in
-const FROZEN_BED_HYSTERESIS = 0.5     # K; thaw threshold = FROZEN_BED_THRESHOLD + this (0 => no hysteresis)
-const CAVITY_FILLING = get(ENV, "CAVITY_FILLING", "filled")   # "unfilled": Shakti.UnfilledCavities (free-surface regime, p_w >= 0, see Shakti's unfilled_cavities.jl); "filled": the original equations
+# Shakti coupling (Shakti >= 1.0): its configuration (SHAKTI_SHEET, SHAKTI_SOLVER, DT_SHAKTI_HOURS,
+# DT_YELMO_YR, FROZEN_BED_THRESHOLD, ...) and the Yelmo <-> Shakti exchange, shared with the other
+# ice-sheet driver.
+include(joinpath(@__DIR__, "shakti_coupling.jl"))
+include(joinpath(@__DIR__, "yelmo_build_check.jl"))
 
 # ── Backend selection ────────────────────────────────────────────────────────
 # "yelmo" (default) — pure-Julia YelmoModel, as this script has always run.
@@ -239,7 +212,7 @@ const CAVITY_FILLING = get(ENV, "CAVITY_FILLING", "filled")   # "unfilled": Shak
 # only touch interior(...) fields, which both backends expose identically (FastHydrology's own
 # fields are plain (Nx, Ny) matrices). What differs is model
 # construction (build_yelmo vs build_yelmo_mirror) and how the "N_eff is set externally" flag
-# is expressed: yneff.method = -1 in Julia's YelmoParameters (dyn.N_eff left alone) vs.
+# is expressed: yhyd.bkt_N_closure = -1 in Julia's YelmoParameters (dyn.N_eff left alone) and
 # hyd.bkt_N_closure = -1 in Fortran's &yhyd (N_CLOSURE_EXTERNAL -- apply_N_closure leaves
 # hyd%now%N untouched) plus pushing N via the C API's hyd_N setter (yelmo_set_var2D,
 # case("hyd_N")): calc_ydyn_neff's dyn%now%N_eff = hyd%now%N fast path then
@@ -295,7 +268,7 @@ end
 
 # ── Yelmo setup ───────────────────────────────────────────────────────────────
 
-"""`external_neff = true` overrides `yneff.method` to -1 (see `setup_yelmo` for the full
+"""`external_neff = true` overrides `yhyd.bkt_N_closure` to -1 (see `setup_yelmo` for the full
 rationale) -- only appropriate for a branch where hydrology coupling will actually push N_eff
 every step. The "No coupling" branch must pass `external_neff = false` and keep the shared nml's
 own method = 3 (van Pelt & Bueler till closure): nothing would ever push N_eff for it, so under
@@ -319,15 +292,15 @@ function build_yelmo_parameters(; external_neff::Bool)
     p = _override_field(p, :yelmo_masks,     masks)
 
     if external_neff
-        # run01/Greenland.nml sets yneff.method = 3 (van Pelt & Bueler till closure), which makes
-        # calc_ydyn_neff! *recompute* dyn.N_eff from thrm.H_w every step -- silently discarding
-        # whatever N_eff the coupling below just pushed in from K24/HAB/Shakti before Yelmo.step!
-        # ever uses it (H_w still feeds through, but as an input to Yelmo's own till closure, not
-        # as the hydrology model's own N). method = -1 is the one setting that makes
+        # run01/Greenland.nml keeps the default yhyd.bkt_N_closure = 3 (van Pelt & Bueler till
+        # closure), which makes calc_ydyn_neff! *recompute* dyn.N_eff from the till water every step --
+        # silently discarding whatever N_eff the coupling below just pushed in from K24/HAB/Shakti
+        # before Yelmo.step! ever uses it. bkt_N_closure = -1 is the one setting that makes
         # calc_ydyn_neff! a no-op ("N_eff set externally -- leave alone", see
         # Yelmo.jl/src/dyn/neff.jl), so the pushed N_eff is what the velocity solve actually sees.
-        yneff = _override_field(p.yneff, :method, -1)
-        p     = _override_field(p, :yneff, yneff)
+        # (Yelmo.jl's retired yneff.method carried this flag before.)
+        yhyd = _override_field(p.yhyd, :bkt_N_closure, -1)
+        p    = _override_field(p, :yhyd, yhyd)
     end
 
     return p
@@ -357,14 +330,14 @@ function build_yelmo(; external_neff::Bool)
 end
 
 """Mirror counterpart of `build_yelmo_parameters`. `external_neff = true` overrides
-`hyd.bkt_N_closure` to `-1` -- the &yhyd equivalent of the Julia backend's `yneff.method = -1`
+`hyd.bkt_N_closure` to `-1` -- the same flag as the Julia backend's `yhyd.bkt_N_closure = -1`
 (see `build_yelmo_parameters`'s docstring for the full rationale, and
 `yelmo/src/yelmo_dynamics.f90::calc_ydyn_neff` for the Fortran-side bypass this flag controls).
 Same contract as the Julia backend: only appropriate for a branch that will actually push
 N_eff every step. "No coupling" must pass `external_neff = false` and keep the shared nml's own
 &yhyd default (`bkt_N_closure = 3`, till closure), so `calc_ydyn_neff` keeps recomputing `dyn%now%N_eff`
 from `hyd%now%N` (FastHydrology's till closure) every step -- nothing ever pushes N_eff for
-that branch, same reasoning as `yneff.method = 3` on the Julia side."""
+that branch, same reasoning as `bkt_N_closure = 3` on the Julia side."""
 function build_yelmo_parameters_mirror(; external_neff::Bool)
     p = YelmoMirrorParameters(YELMO_NML_MIRROR, "Antarctica")
 
@@ -442,6 +415,7 @@ end
 function build_yelmo_mirror(; external_neff::Bool, alias = "fasthydro_mirror_ant",
                             rundir = joinpath(RUN_DIR, "runs", get(ENV, "SLURM_JOB_ID", "local")))
     mkpath(rundir)
+    check_yelmo_build(joinpath(pkgdir(Yelmo), "yelmo", "libyelmo", "include", "libyelmo_c_api.so"))
     if MIRROR_SETUP == "ismip7"
         nml = joinpath(rundir, alias * "_Antarctica.nml")
         write(nml, mirror_nml_ismip7(; external_neff))
@@ -666,7 +640,7 @@ end
 (`yelmo.hooks.neff_from_ub`, see YelmoHooks.jl). N comes from `FastHydrology.N_from_ub!`: the routing
 (q, |grad phi|, phi0) stays as the step's full K24 update (`couple_step!`) left it; the geometry and
 rate factor the velocity solve uses are refreshed in place, as the inputs of that update were.
-Requires `yneff.method = -1` (set by `external_neff`). A no-op for models whose N does not respond to
+Requires `yhyd.bkt_N_closure = -1` (set by `external_neff`). A no-op for models whose N does not respond to
 u_b. Julia backend: `yelmo.hooks.neff_from_ub`; Mirror backend: Fortran Yelmo's DIVA iteration calls back into
 Julia (`yelmo_set_neff_callback!`)."""
 const NEFF_CALLS = Ref(0)   # calls of the N hook (diagnostic)
@@ -760,178 +734,6 @@ end
 
 # ── Shakti: build + coupling functions ────────────────────────────────────────
 
-"""Shakti's mask from Yelmo's current state. GROUNDED where Yelmo solves a grounded basal column:
-fully ice-covered (f_ice == 1), mostly grounded (f_grnd >= 0.5) and with a dynamic column H_ice_dyn
-(which carries partly covered front and grounding-line cells as full columns) thicker than
-ytherm.H_ice_thin -- Yelmo's own test for solving the column, so the two models book melt over the
-same area. Partly grounded cells (0 < f_grnd < 1) take Yelmo's mixed T_pmp/T_shlf basal condition,
-not the capacity rule; the majority-grounded ones are kept so grounding-line water drains to the ocean. Elsewhere OCEAN (bed below sea level) or LAND, the domain edge
-OTHER_BASIN (closed boundary), and an isolated GROUNDED cell (no GROUNDED neighbour) OTHER_BASIN too:
-all its face conductances vanish, so its matrix row would be zero and the Cholesky factorization fail."""
-function _shakti_mask(yelmo)
-    Nx, Ny = yelmo.g.Nx, yelmo.g.Ny
-    f_ice  = interior(yelmo.tpo.f_ice, :, :, 1)
-    f_grnd = interior(yelmo.tpo.f_grnd, :, :, 1)
-    H      = interior(yelmo.tpo.H_ice_dyn, :, :, 1)
-    zb     = interior(yelmo.bnd.z_bed, :, :, 1)
-    H_thin = hasproperty(yelmo.p.ytherm, :H_ice_thin) ? yelmo.p.ytherm.H_ice_thin : 10.0   # Yelmo default
-    mask = fill(Shakti.OTHER_BASIN, Nx, Ny)
-    for j in 1:Ny, i in 1:Nx
-        mask[i, j] = (f_ice[i, j] == 1 && f_grnd[i, j] >= 0.5 && H[i, j] > H_thin) ? Shakti.GROUNDED :
-                     zb[i, j] < 0 ? Shakti.OCEAN : Shakti.LAND
-    end
-    mask[[1, Nx], :] .= Shakti.OTHER_BASIN
-    mask[:, [1, Ny]] .= Shakti.OTHER_BASIN
-    for j in 2:(Ny - 1), i in 2:(Nx - 1)
-        if mask[i, j] == Shakti.GROUNDED
-            mask[i+1, j] == Shakti.GROUNDED || mask[i-1, j] == Shakti.GROUNDED ||
-            mask[i, j+1] == Shakti.GROUNDED || mask[i, j-1] == Shakti.GROUNDED || (mask[i, j] = Shakti.OTHER_BASIN)
-        end
-    end
-    return mask
-end
-
-
-"""Build a FastHydrology TimeSimulation wrapping a Shakti simulation, seeded from `yelmo`'s current
-fields. Modeling choices with no direct Yelmo equivalent (flagged inline): Shakti's mask
-categories, the initial gap height, and no moulin/point-source coupling (melt is generated
-internally from geothermal flux + frictional heating, matching Shakti's own real-glacier example).
-
-`dt_yr` is Shakti's own step (DT_SHAKTI_YR, hours); Yelmo advances every DT_YELMO_YR (see `_step!`)."""
-function build_hydrology_sim_Shakti(yelmo, dt_yr)
-
-    T = Float64   # Shakti's own solvers are written for Float64
-
-    Nx, Ny = yelmo.g.Nx, yelmo.g.Ny
-    dx, dy = yelmo.g.Δxᶜᵃᵃ, yelmo.g.Δyᵃᶜᵃ
-
-    grid = Shakti.Grid(Nx, Ny, T((Nx - 1) * dx), T((Ny - 1) * dy))
-
-    mask = _shakti_mask(yelmo)   # also re-applied every coupling step (Yelmo_to_FastHydrology_Shakti!)
-
-    zb     = interior(yelmo.bnd.z_bed, :, :, 1)
-    H      = interior(yelmo.tpo.H_ice, :, :, 1)
-    # Shakti derives H = zs - zb - b internally (compute_H!), so zs must be reconstructed as
-    # zb + H_ice here rather than read from yelmo.tpo.z_srf directly: z_srf is referenced to sea
-    # level (0 over open ocean), not to zb + H_ice, so feeding it in directly would make Shakti
-    # read open-ocean bathymetry as if it were ice thickness (matches Shakti's own real-glacier
-    # example, Helheim.jl, which builds zs the same way).
-    zs     = zb .+ H
-    A_visc = perYear2perSecond.(mean(interior(yelmo.mat.ATT), dims=3)[:, :, 1])
-    ub_x   = perYear2perSecond.(interior(yelmo.dyn.ux_b, :, :, 1))
-    ub_y   = perYear2perSecond.(interior(yelmo.dyn.uy_b, :, :, 1))
-    taub_x = interior(yelmo.dyn.taub_acx, :, :, 1)   # already in Pa, no time unit to convert
-    taub_y = interior(yelmo.dyn.taub_acy, :, :, 1)
-    G      = _G(yelmo)   # mW/m^2 -> W/m^2 - WARNING: this field might contain a -9999.0 fill sentinel
-    ieb    = zeros(size(G))   # Shakti's own input: none here (Yelmo's englacial drainage is ieb_external, below)
-
-    # b_max = 1 m (ISSM SHAKTI default) caps the negative-N runaway: where N < 0 creep opens the gap,
-    # and with no cap it grows without bound (Greenland 16 km coupled test: b -> 1e35 m at an edge cell).
-    # SHAKTI_N_MIN: global floor on N [Pa] (default -Inf = none; a floor of 0 makes the head rows of nearly cut-off cells singular and crashed the GPU solve)
-    p  = Shakti.ModelParameters(rho_i = RHO_I, L = L_ICE, b_max = parse(Float64, get(ENV, "SHAKTI_B_MAX", "1.0")),
-                                mdot_includes_potential = get(ENV, "SHAKTI_MDOT_POTENTIAL", "true") == "true",
-                                N_min = parse(Float64, get(ENV, "SHAKTI_N_MIN", "-Inf")),
-                                b_min = parse(Float64, get(ENV, "SHAKTI_B_MIN", "1e-6")),
-                                clamp_budget = parse(Int, get(ENV, "SHAKTI_CLAMP_BUDGET", "0")),   # water budget where b is clamped (Shakti gap_budget_terms)
-                                outflow_only_land  = get(ENV, "SHAKTI_OUTFLOW_ONLY", "true") == "true",    # LAND/OCEAN faces only drain the ice (Shakti default; compute_face_masks!)
-                                outflow_only_ocean = get(ENV, "SHAKTI_OUTFLOW_ONLY", "true") == "true",
-                                T_freeze = FROZEN_BED_THRESHOLD === nothing ? -1.0 : FROZEN_BED_THRESHOLD, # only used when the frozen bed is on, see FROZEN_BED_THRESHOLD
-                                T_hysteresis = FROZEN_BED_HYSTERESIS)
-    # TODO/REMINDER (frozen bed): thawing regions needs b_min > 0. ModelParameters' default b_min = 0 reseeds thawed cells at
-    # b = 0; on real data (pan-Antarctica 32km, whole cold bed thawed at once) that diverged to NaN, whereas b_min = 1e-6
-    # (and 1e-4, 1e-3) converged fine. Under CUDSS it fails silently. Set b_min here (e.g. 1e-6) before relying on FROZEN_BED_THRESHOLD.
-    FROZEN_BED_THRESHOLD !== nothing && p.b_min <= 0 &&
-        @warn "FROZEN_BED_THRESHOLD is set but Shakti's b_min = $(p.b_min) (<= 0): thawing frozen-bed cells will reseed them at b = 0 and can diverge (NaN Picard). Set b_min > 0, e.g. 1e-6. See TODO in build_hydrology_sim_Shakti."
-    mi = Shakti.ConstantMeltInput()
-    sl = Shakti.PrescribedSlidingLaw()   # taub is supplied directly from Yelmo's own dynamics solve, not solved by Shakti
-
-    # initial gap: 1 mm where Yelmo's bed is temperate, b_min where it is frozen (water at a cold bed
-    # would only refreeze; no Yelmo equivalent of the gap height)
-    gap0  = ifelse.(interior(yelmo.thrm.T_prime_b, :, :, 1) .>= -0.1, 1e-3, p.b_min)
-    state = Shakti.State(grid)
-    Shakti.set_initial_conditions!(state, grid, p, sl, mask, A_visc, zb, zs, gap0, G, ub_x, ub_y, ieb, taub_x, taub_y)
-    Shakti.set_ieb_external!(state, perYear2perSecond.(_melt_int(yelmo) .* (RHO_I / RHO_W)))   # englacial water drained to the bed [m/s water], added to Shakti's own ieb
-
-    ls = SHAKTI_SOLVER == "cg_mf"    ? Shakti.CGIterativeSolver(grid, Shakti.MatrixFreeLinearSystem) :
-         SHAKTI_SOLVER == "cholesky" ? Shakti.CholeskyDirectSolver(grid) :
-         error("SHAKTI_SOLVER = $SHAKTI_SOLVER (use \"cholesky\" or \"cg_mf\")")
-    ps = Shakti.PicardSolver(500, 1e-6, ls, grid)
-
-    # tsteps is inert here: it only matters for Shakti.run!'s own loop/observer bookkeeping, and
-    # this coupling drives Shakti with FastHydrology.step! (see couple_step! below), not run!.
-    dt_seconds = dt_yr * FastHydrology.SECONDS_PER_YEAR
-    shakti_sim = Shakti.Simulation(grid, state, 1, dt_seconds, p, "implicit", String[], mi, sl; ps = ps,
-        cavity_filling = CAVITY_FILLING == "unfilled" ? Shakti.UnfilledCavities() : Shakti.FilledCavities())
-
-    model = ShaktiHydroModel(shakti_sim)
-    return TimeSimulation(model)
-end
-
-"""Push Yelmo's current ice geometry, rheology, and basal stress/velocity into the wrapped Shakti
-simulation, and Shakti's mask from Yelmo's (`_shakti_mask`, `Shakti.set_mask!`). Unlike `set_initial_conditions!`, Shakti's own per-timestep `step!` does *not*
-re-derive H/po/abs_ub from zs/zb/ub_x/ub_y on its own (only `set_initial_conditions!` and
-`compute_beta!` -- called internally each step -- touch those), so this has to call the matching
-`compute_*!` refreshers explicitly after pushing the raw fields, or the coupling would silently
-keep using the ice geometry/velocity from `build_hydrology_sim_Shakti`'s initial call forever."""
-function Yelmo_to_FastHydrology_Shakti!(shakti_sim, yelmo)
-    s = shakti_sim.state
-
-    # copyto! (not .=) so the same code fills CPU or GPU (Shakti CUDA backend) state arrays
-    zb    = interior(yelmo.bnd.z_bed, :, :, 1)
-    copyto!(s.zb, Array(zb))
-    H_ice = interior(yelmo.tpo.H_ice, :, :, 1)
-    # Reconstructed as zb + H_ice, not read from yelmo.tpo.z_srf -- see build_hydrology_sim_Shakti's
-    # comment: z_srf is sea-level-referenced over open ocean, not zb + H_ice, and Shakti's own
-    # H = zs - zb - b derivation would otherwise read ocean depth as ice thickness there.
-    copyto!(s.zs, zb .+ H_ice)
-
-    copyto!(s.A_visc, Array(perYear2perSecond.(mean(interior(yelmo.mat.ATT), dims=3)[:, :, 1])))
-    copyto!(s.ub_x, Array(perYear2perSecond.(interior(yelmo.dyn.ux_b, :, :, 1))))
-    copyto!(s.ub_y, Array(perYear2perSecond.(interior(yelmo.dyn.uy_b, :, :, 1))))
-    copyto!(s.taub_x, Array(interior(yelmo.dyn.taub_acx, :, :, 1)))
-    copyto!(s.taub_y, Array(interior(yelmo.dyn.taub_acy, :, :, 1)))
-    copyto!(s.G, Array(_G(yelmo)))
-    copyto!(s.q_T, Array(_q_T(yelmo)))
-    Shakti.set_ieb_external!(s, perYear2perSecond.(_melt_int(yelmo) .* (RHO_I / RHO_W)))   # Yelmo's englacial drainage, added to Shakti's own ieb
-
-    Shakti.compute_H!(s)
-    Shakti.compute_po!(s, shakti_sim.p)
-    Shakti.set_mask!(s, shakti_sim.p, _shakti_mask(yelmo))   # follow Yelmo's grounded, solved cells
-    Shakti.compute_abs_ub!(s)          # |u_b| from the new ub_x/ub_y
-    Shakti.compute_H!(s)               # ice thickness from the new zs/zb/b
-    Shakti.compute_po!(s, shakti_sim.p) # overburden pressure from the new H
-end
-
-"""Reclassifies grounded cells between GROUNDED and FROZEN_BED each coupling step, driven by
-Yelmo's live basal temperature relative to pressure melting (`yelmo.thrm.T_prime_b`, K). Only
-called when `frozen_bed_threshold !== nothing` (see `couple_step!(::ShaktiHydroModel, ...)` below).
-
-The criterion lives in Shakti, not here: `Shakti.update_frozen_mask!` freezes a GROUNDED cell with
-`T_prime_b < p.T_freeze` and thaws a FROZEN_BED cell with `T_prime_b >= p.T_freeze + p.T_hysteresis`
-(both set on `shakti_sim.p` in build_hydrology_sim_Shakti from [`FROZEN_BED_THRESHOLD`](@ref) /
-[`FROZEN_BED_HYSTERESIS`](@ref)), leaving OCEAN/LAND/OTHER_BASIN cells alone. Freezing is a cutoff:
-water still held in a freezing cell is discarded (Shakti's `q_T` term is what gradually refreezes
-it beforehand), see `Shakti.freeze_cells!`'s docstring. Returns Shakti's `(n_frozen, n_thawed,
-discarded_b)` summary."""
-function update_frozen_bed!(shakti_sim, yelmo)
-    T_prime_b = copyto!(similar(shakti_sim.state.b), Array(interior(yelmo.thrm.T_prime_b, :, :, 1)))   # onto the Shakti device
-    return Shakti.update_frozen_mask!(shakti_sim.state, shakti_sim.p, T_prime_b)
-end
-
-"""Copy Shakti's effective pressure / gap height back into Yelmo boundary fields. Shakti's state
-arrays are plain (Nx, Ny) arrays (as are K24/HAB's since FastHydrology v2), hence writing through
-`interior(...)` on the Yelmo side."""
-function FastHydrology_to_Yelmo_Shakti!(yelmo, shakti_sim;
-        dt_host = max(shakti_sim.dt[], yelmo.p.yelmo.dt_min * FastHydrology.SECONDS_PER_YEAR))
-    interior(yelmo.dyn.N_eff, :, :, 1) .= Array(shakti_sim.state.N)
-    interior(yelmo.thrm.H_w,  :, :, 1) .= Array(shakti_sim.state.b) .- (hasproperty(shakti_sim.state, :b_empty) ? Array(shakti_sim.state.b_empty) : 0.0)   # water actually in the gap (gap height less its empty part, Shakti.UnfilledCavities; b_empty = 0 otherwise) stands in for water-layer thickness
-    # capacity for the next gap update, from this step's b, N and |u_b| (Shakti.freeze_on_capacity!)
-    # The gap room is a stock available once per Yelmo step (dt_host [s], the coming Yelmo step),
-    # while Shakti subcycles in hours, so it is spread over the Yelmo step.
-    C_frz = Array(Shakti.freeze_on_capacity!(fill!(similar(shakti_sim.state.b), 0), shakti_sim; dt = dt_host))
-    _push_exchange!(yelmo; C_frz = C_frz, Q_diss = Array(shakti_sim.state.Q_diss), Q_sens = Array(shakti_sim.state.Q_sens))
-end
-
 # ── Coupling dispatch (per active FastHydrology model) ────────────────────────
 
 """Advance the hydrology model by one Yelmo timestep and push results back, dispatched on
@@ -1017,23 +819,6 @@ function couple_step!(::HABHydroModel, sim, yelmo, dt; frozen_bed_threshold = no
     FastHydrology_to_Yelmo_HAB!(yelmo, sim)
 end
 
-function couple_step!(model::ShaktiHydroModel, sim, yelmo, dt; frozen_bed_threshold = nothing)
-    shakti_sim = model.sim
-    # shakti_sim.dt was set to dt_yr * SECONDS_PER_YEAR at construction (build_hydrology_sim_Shakti)
-    # -- if the caller ever runs this coupling with a different outer dt than it was built with,
-    # one Shakti step would silently cover the wrong span of Yelmo time. Guard rather than let that
-    # drift silently.
-    dt_seconds = dt * FastHydrology.SECONDS_PER_YEAR
-    isapprox(dt_seconds, shakti_sim.dt[]; rtol=1e-8) || error(
-        "couple_step! (Shakti): outer dt = $dt yr ($dt_seconds s) does not match " *
-        "shakti_sim.dt[] = $(shakti_sim.dt[]) s -- rebuild the Shakti sim with the dt actually used by run!.")
-
-    Yelmo_to_FastHydrology_Shakti!(shakti_sim, yelmo)
-    frozen_bed_threshold !== nothing && update_frozen_bed!(shakti_sim, yelmo)
-    FastHydrology.step!(sim)   # one Shakti step == one Yelmo step (dt matched, see above)
-    FastHydrology_to_Yelmo_Shakti!(yelmo, shakti_sim)
-end
-
 # ── Time stepping (dispatched on coupling type) ───────────────────────────────
 
 """Single timestep with active hydrology coupling."""
@@ -1043,26 +828,6 @@ end
 function _step!(model, coupling, yelmo, t, dt)
     couple_step!(model, coupling.sim, yelmo, dt; frozen_bed_threshold = coupling.frozen_bed_threshold)
     Yelmo.step!(yelmo, dt)
-end
-
-const _shakti_read_at = Ref(NaN)   # Yelmo time Shakti last read its fields at
-
-"""Shakti: step Shakti every call (dt = its own step), and Yelmo only once `t` is DT_YELMO_YR past
-Yelmo's time. Shakti re-reads Yelmo's fields (and mask) only after Yelmo has moved, and pushes N,
-C, Q_diss, Q_sens right before each Yelmo step, with C spread over that Yelmo step."""
-function _step!(model::ShaktiHydroModel, coupling, yelmo, t, dt)
-    ss = model.sim
-    if yelmo.time != _shakti_read_at[]
-        Yelmo_to_FastHydrology_Shakti!(ss, yelmo)
-        coupling.frozen_bed_threshold !== nothing && update_frozen_bed!(ss, yelmo)
-        _shakti_read_at[] = yelmo.time
-    end
-    FastHydrology.step!(coupling.sim)
-    dt_y = t - yelmo.time
-    if dt_y >= DT_YELMO_YR - 1e-3dt
-        FastHydrology_to_Yelmo_Shakti!(yelmo, ss; dt_host = max(ss.dt[], dt_y * FastHydrology.SECONDS_PER_YEAR))
-        Yelmo.step!(yelmo, dt_y)
-    end
 end
 
 """Single timestep, hydrology disabled — Yelmo advances alone."""
@@ -1102,11 +867,11 @@ function setup_yelmo(; external_neff::Bool)
     end
 
     if external_neff
-        # With N_eff set externally (yneff.method = -1 / hyd.bkt_N_closure = -1 for
+        # With N_eff set externally (yhyd.bkt_N_closure = -1 for
         # external_neff branches), calc_ydyn_neff! is a no-op, so without this N_eff would still
         # be sitting at its Field-allocation default (zero) for that first solve -- a
         # frictionless bed, which is what made the SSA solver diverge before this was added.
-        # Seed it with an overburden estimate (same formula as yneff.method == 1) as a
+        # Seed it with an overburden estimate (same formula as bkt_N_closure == 1, overburden) as a
         # physically reasonable placeholder; the first real couple_step! call overwrites it
         # before the first actual *time* step.
         H_ice = interior(yelmo.tpo.H_ice, :, :, 1)

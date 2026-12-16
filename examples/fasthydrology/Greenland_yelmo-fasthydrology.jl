@@ -47,7 +47,7 @@ const BMB_SHLF_CONST     = -0.5   # [m/yr]
 # Yelmo works in year-based units (velocities in m/yr, ATT in Pa^-3 yr^-1) while FastHydrology
 # (and Shakti) work in SI/second-based units, so every field crossing the coupling is converted:
 # K24/HAB with FastHydrology's perYear2perSecond (365.25 d year), Shakti with Yelmo's own sec_year
-# (365.2422 d, SEC_YEAR in shakti_coupling.jl, the year Fortran converts C_frz back with). RHO_I and L_ICE are Yelmo's (&phys rho_ice, L_ice) and are passed to K24 and
+# (365.2422 d, SEC_YEAR in coupling/shakti.jl, the year Fortran converts C_frz back with). RHO_I and L_ICE are Yelmo's (&phys rho_ice, L_ice) and are passed to K24 and
 # Shakti too, so all three convert between ice, water and heat the same way.
 const RHO_I = 910.0
 const RHO_W = 1000.0
@@ -63,18 +63,6 @@ const L_ICE = 333500.0
 
 """Heat conducted from the bed into the ice [W/m^2] (Yelmo's Q_ice_b, mW/m^2)."""
 _q_T(yelmo) = interior(yelmo.thrm.Q_ice_b, :, :, 1) .* 1e-3
-# Heat from below [W/m^2] for the hydrology's melt balance: the flux at the top of Yelmo's bedrock
-# column (Q_rock), which is what Yelmo's own basal balance uses -- not Q_geo at depth, which differs
-# while the bedrock is still warming. With Q_geo, L*mdot = G + Q_b + Q_wat - q_T is off from Yelmo's
-# balance by Q_geo - Q_rock. SHAKTI_G_SOURCE=geo restores the old behaviour.
-const G_SOURCE = get(ENV, "SHAKTI_G_SOURCE", "rock")
-_G(yelmo) = interior(G_SOURCE == "geo" ? yelmo.bnd.Q_geo : yelmo.thrm.Q_rock, :, :, 1) .* 1e-3
-
-"""Englacial water drained to the bed [m/yr ice equivalent] (Yelmo's melt_int; zero where the
-backend does not provide it)."""
-_melt_int(yelmo) = hasproperty(yelmo.thrm, :melt_int) ? interior(yelmo.thrm.melt_int, :, :, 1) :
-                   zeros(size(interior(yelmo.thrm.Q_ice_b, :, :, 1)))
-
 """Push the hydrology's capacity and water-side heat into Yelmo (SI units); Mirror backend only."""
 _push_exchange!(yelmo; kwargs...) = BACKEND == "mirror" && get(ENV, "K24_CAP", "hyd") == "hyd" ? Yelmo.yelmo_set_hydrology_exchange!(yelmo; kwargs...) : nothing
 
@@ -92,13 +80,17 @@ const TIME_END_YR = 4.0
 # Shakti coupling (Shakti >= 1.0): its configuration (SHAKTI_SHEET, SHAKTI_SOLVER, DT_SHAKTI_HOURS,
 # DT_YELMO_YR, FROZEN_BED_THRESHOLD, ...) and the Yelmo <-> Shakti exchange, shared with the other
 # ice-sheet driver.
-include(joinpath(@__DIR__, "shakti_coupling.jl"))
-include(joinpath(@__DIR__, "yelmo_build_check.jl"))
+# The coupling, one file per model (coupling/): framework (types, time loop), Yelmo side, and each
+# hydrology model. K24 stays below: its Greenland and Antarctica versions differ (the K24 spin-up knobs).
+for f in ("framework.jl", "yelmo.jl", "shakti.jl", "hab.jl")
+    include(joinpath(@__DIR__, "coupling", f))
+end
 
 # ── Backend selection ────────────────────────────────────────────────────────
-# "yelmo" (default) — pure-Julia YelmoModel, as this script has always run.
-# "mirror"           — YelmoMirror, the Fortran-backed backend (ccall into libyelmo_c_api.so).
-#                       Set FASTHYDRO_BACKEND=mirror to use this instead.
+# "mirror" (default) — YelmoMirror, the Fortran-backed backend (ccall into libyelmo_c_api.so),
+#                      the one for coupled runs.
+# "yelmo"            — pure-Julia YelmoModel (FASTHYDRO_BACKEND=yelmo), for comparison only:
+#                      much slower on these setups.
 #
 # Every coupling function below (Yelmo_to_FastHydrology_*!, FastHydrology_to_Yelmo_*!,
 # couple_step!, step!, run!) is reused unchanged across both backends -- on the Yelmo side they
@@ -111,7 +103,7 @@ include(joinpath(@__DIR__, "yelmo_build_check.jl"))
 # case("hyd_N")): calc_ydyn_neff's dyn%now%N_eff = hyd%now%N fast path then
 # carries the pushed value through. Yelmo.jl's yelmo_sync! already pushes ylmo.dyn.N_eff under
 # both cnames, so writing yelmo.dyn.N_eff in *_to_Yelmo_*! below reaches Fortran either way.
-const BACKEND = lowercase(get(ENV, "FASTHYDRO_BACKEND", "yelmo"))
+const BACKEND = lowercase(get(ENV, "FASTHYDRO_BACKEND", "mirror"))
 BACKEND in ("yelmo", "mirror") ||
     error("FASTHYDRO_BACKEND must be 'yelmo' or 'mirror', got '$BACKEND'")
 
@@ -143,11 +135,6 @@ const BRANCH_SEL = get(ENV, "FASTHYDRO_BRANCH", "")
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-"""Replace field `f` in struct `s` with value `v`, returning a new instance."""
-function _override_field(s, f::Symbol, v)
-    vals = (n === f ? v : getfield(s, n) for n in fieldnames(typeof(s)))
-    return typeof(s)(vals...)
-end
 
 """Compute a lazy `BinaryOperation` and return the interior 2-D slice."""
 function _compute_interior(op)
@@ -250,27 +237,7 @@ function build_yelmo_parameters_mirror(; external_neff::Bool)
     return p
 end
 
-"""Mirror counterpart of `build_yelmo`. Unlike the Julia backend, Mirror's Fortran-side
-`yelmo_init` reads topography/masks/regions itself from the nml's own
-`ice_data/{domain}/{grid_name}/...` path templates, resolved relative to the process's current
-working directory (`RUN_DIR`, since the preamble `cd`s there) -- see
-`examples/ice_data/Greenland/GRL-16KM/` for the symlinks this relies on (same data as
-DATA_DIR, under the exact filenames the nml expects). No `init_topo_load!`/`init_masks!`
-equivalent is needed here; Fortran does that itself during `yelmo_init`."""
-_nml_val(v::Bool) = v ? ".true." : ".false."
-_nml_val(v::AbstractString) = "'" * v * "'"
-_nml_val(v) = string(v)
 
-"""Set `key = value` in namelist group `&group` of `txt` (replacing the key or appending it)."""
-function _nml_set(txt::AbstractString, group::AbstractString, key::AbstractString, val)
-    m = match(Regex("^&$(group)[ \\t]*\\n(.*?)^/", "ms"), txt)
-    m === nothing && error("namelist group &$group not found")
-    lines = split(chomp(m.captures[1]), '\n')
-    i = findfirst(l -> (k = match(r"^\s*(\w+)\s*=", l); k !== nothing && lowercase(k.captures[1]) == lowercase(key)), lines)
-    newl = " $(key) = $(_nml_val(val))"
-    i === nothing ? push!(lines, newl) : (lines[i] = newl)
-    return txt[1:prevind(txt, m.offset)] * "&$(group)\n" * join(lines, "\n") * "\n/" * txt[m.offset + ncodeunits(m.match):end]
-end
 
 """The ISMIP7 namelist for one run: restart from `restart`, enthalpy thermodynamics with the capacity
 basal BC (capacity from the hydrology when coupled, from Yelmo's own till bucket otherwise), and N_eff
@@ -296,6 +263,13 @@ function mirror_nml_ismip7(; external_neff::Bool, restart = get(ENV, "YELMO_REST
 end
 
 # rundir: one folder per Slurm job, so concurrent runs never share a namelist or output files
+"""Mirror counterpart of `build_yelmo`. Unlike the Julia backend, Mirror's Fortran-side
+`yelmo_init` reads topography/masks/regions itself from the nml's own
+`ice_data/{domain}/{grid_name}/...` path templates, resolved relative to the process's current
+working directory (`RUN_DIR`, since the preamble `cd`s there) -- see
+`examples/ice_data/Greenland/GRL-16KM/` for the symlinks this relies on (same data as
+DATA_DIR, under the exact filenames the nml expects). No `init_topo_load!`/`init_masks!`
+equivalent is needed here; Fortran does that itself during `yelmo_init`."""
 function build_yelmo_mirror(; external_neff::Bool, alias = "fasthydro_mirror",
                             rundir = joinpath(RUN_DIR, "runs", get(ENV, "SLURM_JOB_ID", "local")))
     mkpath(rundir)
@@ -340,24 +314,6 @@ function apply_forcing_mirror!(y, rho_ice, rho_w)
     fill!(interior(y.bnd.z_sl), 0.0)
     return y
 end
-
-abstract type HydrologyCoupling end
-
-"""Fully coupled: Yelmo ↔ FastHydrology exchange each timestep. `S` is whichever FastHydrology
-simulation type (`SteadyStateSimulation{KazmierczakHydroModel}`, `SteadyStateSimulation{HABHydroModel}`,
-or `TimeSimulation{ShaktiHydroModel}`) `build_hydrology_sim_*` below produced -- `couple_step!`
-dispatches on `sim.model`'s type to run the right coupling for whichever one is active.
-
-`frozen_bed_threshold`: see [`FROZEN_BED_THRESHOLD`](@ref)'s own definition above (a `T_prime_b` threshold in K, or `nothing`) -- forwarded to
-`couple_step!` every step (only the Shakti method does anything with it)."""
-struct CoupledHydrology{S, FB} <: HydrologyCoupling
-    sim::S
-    frozen_bed_threshold::FB
-end
-CoupledHydrology(sim; frozen_bed_threshold = nothing) = CoupledHydrology(sim, frozen_bed_threshold)
-
-"""No hydrology: Yelmo advances alone."""
-struct NoCoupling <: HydrologyCoupling end
 
 # ── K24 (Kazmierczak et al. 2024): build + coupling functions ─────────────────
 
@@ -474,42 +430,6 @@ function FastHydrology_to_Yelmo_K24!(yelmo, sim)
     _push_exchange!(yelmo; C_frz = C_frz, Q_diss = Array(sim.model.Q_diss))
 end
 
-# ── HAB (height above buoyancy): build + coupling functions ───────────────────
-
-"""Build a FastHydrology SteadyStateSimulation wrapping HABHydroModel, from `yelmo`'s current fields.
-HAB needs no model-specific input fields (no abs_v_b/A_visc/mdot/kappa), only the shared
-mask/h/b state."""
-function build_hydrology_sim_HAB(yelmo)
-
-    T = Float32
-    Nx, Ny = yelmo.g.Nx, yelmo.g.Ny
-    xlims  = (0, T(yelmo.g.Δxᶜᵃᵃ * Nx))
-    ylims  = (0, T(yelmo.g.Δyᵃᶜᵃ * Ny))
-
-    mask = _fh_mask(yelmo)
-    h    = interior(yelmo.tpo.H_ice, :, :, 1)
-    b    = interior(yelmo.bnd.z_bed, :, :, 1)
-
-    grid  = ArrayHydroGrid(Nx, Ny, xlims, ylims; T = T)
-    model = HABHydroModel(grid)
-    state = HydroState(grid, HydroMask(mask), h, b)
-    return SteadyStateSimulation(model, grid, state)
-end
-
-"""Copy Yelmo fields → FastHydrology state (HAB)."""
-function Yelmo_to_FastHydrology_HAB!(sim, yelmo)
-    sim.state.mask .= _fh_mask(yelmo)
-    sim.state.h    .= interior(yelmo.tpo.H_ice, :, :, 1)
-    sim.state.b    .= interior(yelmo.bnd.z_bed, :, :, 1)
-end
-
-"""Copy FastHydrology outputs → Yelmo boundary fields (HAB has no time-evolving water layer, only N)."""
-function FastHydrology_to_Yelmo_HAB!(yelmo, sim)
-    yelmo.dyn.N_eff .= sim.state.N
-end
-
-# ── Shakti: build + coupling functions ────────────────────────────────────────
-
 # ── Coupling dispatch (per active FastHydrology model) ────────────────────────
 
 """Advance the hydrology model by one Yelmo timestep and push results back, dispatched on
@@ -522,74 +442,6 @@ function couple_step!(::KazmierczakHydroModel, sim, yelmo, dt; frozen_bed_thresh
     FastHydrology_to_Yelmo_K24!(yelmo, sim)
 end
 
-function couple_step!(::HABHydroModel, sim, yelmo, dt; frozen_bed_threshold = nothing)
-    Yelmo_to_FastHydrology_HAB!(sim, yelmo)
-    FastHydrology.run!(sim)
-    FastHydrology_to_Yelmo_HAB!(yelmo, sim)
-end
-
-# ── Time stepping (dispatched on coupling type) ───────────────────────────────
-
-"""Single timestep with active hydrology coupling."""
-function step!(coupling::CoupledHydrology, yelmo, t, dt)
-    _step!(coupling.sim.model, coupling, yelmo, t, dt)
-end
-function _step!(model, coupling, yelmo, t, dt)
-    couple_step!(model, coupling.sim, yelmo, dt; frozen_bed_threshold = coupling.frozen_bed_threshold)
-    Yelmo.step!(yelmo, dt)
-end
-
-"""Single timestep, hydrology disabled — Yelmo advances alone."""
-function step!(::NoCoupling, yelmo, t, dt)
-    Yelmo.step!(yelmo, dt)
-end
-
-"""Run the simulation to `time_end` using whatever coupling strategy is provided."""
-function run!(coupling::HydrologyCoupling, yelmo; dt=1.0, time_end=3.0)
-    for t in dt:dt:time_end
-        step!(coupling, yelmo, t, dt)
-        # write_output!(yelmo_out, yelmo)
-        println("t = $t yr")
-    end
-end
-
-"""Build a fresh, initialized Yelmo model (same recipe every time, so runs start from the same t=0
-state). `external_neff` must match whatever the coupling built from the returned model will do:
-`true` for a branch that pushes hydrology-derived N_eff every step (K24/HAB/Shakti), `false` for
-"No coupling" (see `build_yelmo_parameters`/`build_yelmo_parameters_mirror`).
-
-Dispatches on the global `BACKEND` ("yelmo" or "mirror"). The N_eff bootstrap seed below applies
-identically to both: `init_state!` (called at the end, for either backend) runs an internal
-predictor/corrector spin-up -- including one velocity solve -- before the main time loop has
-ever called `couple_step!` to push a real hydrology-derived N_eff. For "mirror", `init_state!`
-also does `yelmo_sync!` first thing, pushing whatever's currently in `yelmo.dyn.N_eff` (Julia
-buffer) into Fortran before that spin-up runs -- so seeding it here works the same way for both
-backends, just via a different underlying push mechanism."""
-function setup_yelmo(; external_neff::Bool)
-    if BACKEND == "mirror"
-        p, yelmo = build_yelmo_mirror(; external_neff)
-        rho_ice, g = p.phys.rho_ice, p.phys.g
-    else
-        p, yelmo = build_yelmo(; external_neff)
-        yelmo.bnd.H_sed .= 100.0
-        rho_ice, g = yelmo.c.rho_ice, yelmo.c.g
-    end
-
-    if external_neff
-        # With N_eff set externally (yhyd.bkt_N_closure = -1 for
-        # external_neff branches), calc_ydyn_neff! is a no-op, so without this N_eff would still
-        # be sitting at its Field-allocation default (zero) for that first solve -- a
-        # frictionless bed, which is what made the SSA solver diverge before this was added.
-        # Seed it with an overburden estimate (same formula as bkt_N_closure == 1, overburden) as a
-        # physically reasonable placeholder; the first real couple_step! call overwrites it
-        # before the first actual *time* step.
-        H_ice = interior(yelmo.tpo.H_ice, :, :, 1)
-        interior(yelmo.dyn.N_eff, :, :, 1) .= rho_ice * g .* H_ice
-    end
-
-    init_state!(yelmo, 0.0; thrm_method="robin-cold")
-    return yelmo
-end
 
 # ── Plotting (dispatched on simulation type) ──────────────────────────────────
 

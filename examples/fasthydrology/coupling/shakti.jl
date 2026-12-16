@@ -1,7 +1,7 @@
 # ── Yelmo <-> Shakti two-way coupling (Shakti >= 1.0, through FastHydrology's ShaktiHydroModel) ──
 #
 # Shared by Greenland_yelmo-fasthydrology.jl and Antarctica_yelmo-fasthydrology.jl, which `include`
-# this file. It uses these globals of the including driver (looked up when the functions run):
+# this file (as coupling/shakti.jl). It uses these globals of the including driver (looked up when the functions run):
 #   BACKEND                 "yelmo" (Julia YelmoModel) or "mirror" (YelmoMirror, Fortran)
 #   RHO_I, RHO_W, L_ICE     the driver's copies of Yelmo's &phys constants (checked against the model)
 #   _G, _q_T, _melt_int     basal heat from below, heat conducted into the ice, englacial drainage

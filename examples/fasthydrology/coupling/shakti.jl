@@ -76,13 +76,19 @@ SHAKTI_QB in ("yelmo", "shakti") || error("SHAKTI_QB must be \"yelmo\" or \"shak
 _shakti_qb_kw() = SHAKTI_QB == "yelmo" ? (frictional_heat_abs = :face, frictional_heat_margin = :full) :
                                          (frictional_heat_abs = :cell, frictional_heat_margin = :half)
 
-# Dynamic frozen bed: `nothing` (default) keeps Shakti's mask the one `_shakti_mask` gives. A Float64
-# is Shakti's T_freeze [K of T_prime_b]: each coupling step a GROUNDED cell freezes once
-# T_prime_b < FROZEN_BED_THRESHOLD and a FROZEN_BED cell thaws once T_prime_b >= FROZEN_BED_THRESHOLD +
-# FROZEN_BED_HYSTERESIS (`Shakti.update_frozen_mask!`). Thawing needs b_min > 0 (SHAKTI_B_MIN). K24/HAB
-# have no frozen bed and ignore it.
-const FROZEN_BED_THRESHOLD  = (v = get(ENV, "FROZEN_BED_THRESHOLD", "none"); v == "none" ? nothing : parse(Float64, v))
-const FROZEN_BED_HYSTERESIS = 0.5
+# Dynamic frozen bed (default on, -0.1 K): a Float64 is Shakti's T_freeze [K of T_prime_b]: each coupling
+# step a GROUNDED cell freezes once T_prime_b < FROZEN_BED_THRESHOLD and a FROZEN_BED cell thaws once
+# T_prime_b >= FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS (`Shakti.update_frozen_mask!`). Frozen cells are dry
+# and out of the head solve (N = overburden). Without the mask, cold cells where Yelmo's conductive heat flux
+# exceeds G + Q_b refreeze (mdot < 0) with no water to freeze; Shakti's head is then ill-determined there and
+# every Picard solve hits its iteration cap (GRL-16, A100: 500 its, 2.3 s/step; with the mask 6-9 its,
+# 0.03 s/step; a -1 K threshold does not help, the trouble is in the barely-cold cells). T_prime_b <= 0, so
+# threshold + hysteresis must stay <= 0 or frozen cells never thaw. Thawing needs b_min > 0 (SHAKTI_B_MIN).
+# "none" keeps Shakti's mask the one `_shakti_mask` gives. K24/HAB have no frozen bed and ignore it.
+const FROZEN_BED_THRESHOLD  = (v = get(ENV, "FROZEN_BED_THRESHOLD", "-0.1"); v == "none" ? nothing : parse(Float64, v))
+const FROZEN_BED_HYSTERESIS = parse(Float64, get(ENV, "FROZEN_BED_HYSTERESIS", "0.05"))
+FROZEN_BED_THRESHOLD !== nothing && FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS > 0 &&
+    error("FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS = $(FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS) > 0: T_prime_b <= 0, so frozen cells would never thaw")
 
 # ── Consistency checks ───────────────────────────────────────────────────────
 
@@ -209,7 +215,8 @@ function build_hydrology_sim_Shakti(yelmo, dt_yr)
                                mdot_includes_potential = get(ENV, "SHAKTI_MDOT_POTENTIAL", "true") == "true",
                                outflow_only_land = outflow_only, outflow_only_ocean = outflow_only,
                                T_freeze = FROZEN_BED_THRESHOLD === nothing ? -1.0 : FROZEN_BED_THRESHOLD,
-                               T_hysteresis = FROZEN_BED_HYSTERESIS, _shakti_qb_kw()...)
+                               T_hysteresis = FROZEN_BED_HYSTERESIS, freeze_closed_patches = true,
+                               _shakti_qb_kw()...)
     FROZEN_BED_THRESHOLD !== nothing && p.b_min <= 0 &&
         @warn "FROZEN_BED_THRESHOLD is set but Shakti's b_min = $(p.b_min) (<= 0): thawed cells are reseeded at b = 0 and can diverge. Set SHAKTI_B_MIN > 0."
     mi = Shakti.ConstantMeltInput()
@@ -254,7 +261,8 @@ function Yelmo_to_FastHydrology_Shakti!(shakti_sim, yelmo)
     Shakti.set_ieb_external!(s, _shakti_ieb(yelmo))
 
     _sync_zs!(shakti_sim)
-    Shakti.set_mask!(s, shakti_sim.p, _shakti_mask(yelmo))   # follow Yelmo's grounded, solved cells
+    Shakti.set_mask!(s, shakti_sim.p, _shakti_mask(yelmo))   # follow Yelmo's grounded, solved cells (and
+                                                            # freeze enclosed GROUNDED patches, freeze_closed_patches)
     Shakti.compute_abs_ub!(s)
     _sync_zs!(shakti_sim)                                   # set_mask! may have reset b in reclassified cells
     return nothing
@@ -264,19 +272,51 @@ end
 (`Shakti.update_frozen_mask!`, thresholds p.T_freeze / p.T_hysteresis). Returns Shakti's summary."""
 function update_frozen_bed!(shakti_sim, yelmo)
     T_prime_b = copyto!(similar(shakti_sim.state.b), Array(interior(yelmo.thrm.T_prime_b, :, :, 1)))
-    return Shakti.update_frozen_mask!(shakti_sim.state, shakti_sim.p, T_prime_b)
+    r = Shakti.update_frozen_mask!(shakti_sim.state, shakti_sim.p, T_prime_b)
+    n_dry = FREEZE_DRY_DEFICIT ? freeze_dry_deficit!(shakti_sim) : 0
+    # the dry cells just frozen can enclose a new GROUNDED patch
+    n_closed, w_closed = n_dry > 0 ? Shakti.freeze_isolated_water!(shakti_sim.state, shakti_sim.p) : (0, zero(r.discarded_b))
+    return merge(r, (n_dry = n_dry, n_closed = n_closed, discarded_b = r.discarded_b + w_closed))
 end
 
-"""Hand Shakti's results to Yelmo: N_eff, the water layer H_w (Shakti's water per bed area W, which
-under GlaDS-2 is not the gap height b: an unfilled cavity holds less, an uplift layer more), and to
-the capacity basal BC the freeze-on capacity C_frz [m/s ice] and the water-side heat Q_diss, Q_sens
-[W/m^2]. The gap room is a stock available once per Yelmo step, while Shakti subcycles in hours, so
-C_frz is spread over the coming Yelmo step `dt_host` [s]."""
+# FREEZE_DRY_DEFICIT (default 1): a GROUNDED cell whose gap is at Shakti's floor b_min and whose bed
+# loses heat (G + Q_b - q_T < 0) is frozen too. It has no water to freeze and no inflow (all its faces
+# have b ~ b_min, K ~ b^3 ~ 0), yet its row still carries the freeze-on sink: the head has no fixed
+# point short of dropping below its neighbours to draw water in, and creeps a few mm per Picard
+# iteration (AIS-16, day 43: one cell, rel stuck at 1.01e-6 > tol 1e-6 for 500 iterations).
+# Physically it is a cold, dry bed, so it gets the frozen-bed treatment (N = overburden); it thaws
+# through update_frozen_mask! and stays thawed once its heat budget is positive.
+const FREEZE_DRY_DEFICIT = get(ENV, "FREEZE_DRY_DEFICIT", "1") == "1"
+
+"""Freeze GROUNDED cells with b <= b_min (to 1e-6 relative) and G + Q_b - q_T < 0. Returns the count."""
+function freeze_dry_deficit!(shakti_sim)
+    s, p = shakti_sim.state, shakti_sim.p
+    sel = (s.mask .== Shakti.GROUNDED) .& (s.b .<= p.b_min * (1 + 1e-6)) .& ((s.G .+ s.Q_b .- s.q_T) .< 0)
+    n = count(sel)
+    n > 0 && Shakti.freeze_cells!(s, p, sel)
+    return n
+end
+
+# Enclosed GROUNDED patches (no LAND/OCEAN cell next to any of their cells: all faces closed, nothing
+# fixes the head, the head system is singular; AIS-16 at FROZEN_BED_THRESHOLD = -0.1 had 18 patches,
+# 322 cells, SingularException in the first solve) are frozen by Shakti itself under
+# ModelParameters(freeze_closed_patches = true), inside set_mask! and update_frozen_mask!. A frozen
+# patch whose cells are still temperate thaws at the next update_frozen_mask! and is frozen again while
+# it stays enclosed, so it is dry (N = overburden) for as long as the cold bed around it has no gap.
+
+"""Hand Shakti's results to Yelmo: N_eff, and to the capacity basal BC the freeze-on capacity C_frz
+[m/s ice] and the water-side heat Q_diss, Q_sens [W/m^2]. The gap room is a stock available once per
+Yelmo step, while Shakti subcycles in hours, so C_frz is spread over the coming Yelmo step `dt_host` [s].
+
+Shakti's water W is not handed over. In this configuration (method_transport = 0, bkt_N_closure = -1,
+basal_bc_method = "capacity", cap_source = "hyd", frz_scale off) no Yelmo physics reads a water
+thickness: Fortran `hydro_update` sets hyd%now%W = 0 every Yelmo step, the C API has no thrm_H_w
+setter, and the till bucket W_til only enters the legacy basal BC and the frozen-bed sliding factor,
+both off here. The water reaches Yelmo through N and C_frz."""
 function FastHydrology_to_Yelmo_Shakti!(yelmo, shakti_sim;
         dt_host = max(shakti_sim.dt[], yelmo.p.yelmo.dt_min * SEC_YEAR))
     s = shakti_sim.state
     interior(yelmo.dyn.N_eff, :, :, 1) .= Array(s.N)
-    interior(yelmo.thrm.H_w,  :, :, 1) .= Array(s.W)
     C_frz = Array(Shakti.freeze_on_capacity!(fill!(similar(s.b), 0), shakti_sim; dt = dt_host))
     _push_exchange!(yelmo; C_frz = C_frz, Q_diss = Array(s.Q_diss), Q_sens = Array(s.Q_sens))
     return nothing

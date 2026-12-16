@@ -48,7 +48,12 @@ const RUN_DIR                      = @__DIR__
 # official Antarctica benchmark dataset exists there -- this uses the same locally-transferred
 # ice_data/Antarctica/ANT-32KM/ files tutorial_yelmo_antarctica.jl uses (see that script's
 # header comment: BedMachine topography, RACMO climate, no velocity/age product transferred).
-const DATA_DIR                     = joinpath(dirname(RUN_DIR), "ice_data", "Antarctica", "ANT-32KM")
+# ANT_GRID picks the grid ("ANT-32KM" default, or "ANT-16KM"): data files, the Mirror namelist's
+# &yelmo grid_name and the default ISMIP7 restart all follow it. The ISMIP7 Yelmo namelists of the 32 km
+# (j32_ours) and 16 km (spinup_ANT-16KM_javi) spin-ups differ only in grid_name.
+const ANT_GRID                     = get(ENV, "ANT_GRID", "ANT-32KM")
+ANT_GRID in ("ANT-32KM", "ANT-16KM") || error("ANT_GRID must be 'ANT-32KM' or 'ANT-16KM', got '$ANT_GRID'")
+const DATA_DIR                     = joinpath(dirname(RUN_DIR), "ice_data", "Antarctica", ANT_GRID)
 const PLOT_DIR                     = joinpath(dirname(RUN_DIR), "plots", "antarctica")   # own subdirectory,
     # so this never collides with Greenland_example_yelmo-fasthydro.jl's plots/*.png
 
@@ -56,9 +61,9 @@ const PLOT_DIR                     = joinpath(dirname(RUN_DIR), "plots", "antarc
 # tutorial_yelmo_antarctica.jl makes (see its header comment): every knob it sets is
 # domain-agnostic Yelmo config, so this only has to teach the *data* side of a new domain.
 const YELMO_NML          = joinpath(dirname(RUN_DIR), "run01", "Greenland.nml")   # lives inside this repo, so always relative to it
-const YELMO_REGIONS_FILE = joinpath(DATA_DIR, "ANT-32KM_REGIONS.nc")
-const YELMO_BASINS_FILE  = joinpath(DATA_DIR, "ANT-32KM_BASINS-nasa.nc")
-const YELMO_TOPO_FILE    = joinpath(DATA_DIR, "ANT-32KM_TOPO-BedMachine.nc")
+const YELMO_REGIONS_FILE = joinpath(DATA_DIR, "$(ANT_GRID)_REGIONS.nc")
+const YELMO_BASINS_FILE  = joinpath(DATA_DIR, "$(ANT_GRID)_BASINS-nasa.nc")
+const YELMO_TOPO_FILE    = joinpath(DATA_DIR, "$(ANT_GRID)_TOPO-BedMachine.nc")
 
 # Yelmo works in year-based units (velocities in m/yr, ATT in Pa^-3 yr^-1) while FastHydrology
 # (and Shakti) work in SI/second-based units, so every field crossing the coupling is converted:
@@ -71,7 +76,7 @@ const L_ICE = 333500.0
 
 # Forcing for the "tutorial" Mirror setup (as tutorial_yelmo_antarctica.jl): RACMO2.3 1981-2010
 # monthly means, constant geothermal flux and shelf melt.
-const CLIMATE_FILE   = joinpath(DATA_DIR, "RACMO2.3", "ANT-32KM_RACMO23-ERAINT-HYBRID_1981-2010.nc")
+const CLIMATE_FILE   = joinpath(DATA_DIR, "RACMO2.3", "$(ANT_GRID)_RACMO23-ERAINT-HYBRID_1981-2010.nc")
 const Q_GEO_CONST    = 55.0   # [mW/m^2]
 const BMB_SHLF_CONST = -0.5   # [m/yr]
 
@@ -189,7 +194,7 @@ const TIME_END_YR = 4.0
 # ice-sheet driver.
 # The coupling, one file per model (coupling/): framework (types, time loop), Yelmo side, and each
 # hydrology model. K24 stays below: its Greenland and Antarctica versions differ (the K24 spin-up knobs).
-for f in ("framework.jl", "yelmo.jl", "shakti.jl", "hab.jl")
+for f in ("framework.jl", "yelmo.jl", "shakti.jl", "hab.jl", "aguamenti.jl")
     include(joinpath(@__DIR__, "coupling", f))
 end
 
@@ -229,8 +234,10 @@ const YELMO_NML_MIRROR = joinpath(dirname(RUN_DIR), "tutorial", "Antarctica_mirr
 # "tutorial": the older ANT-32KM cold start (YELMO_NML_MIRROR, RACMO forcing pushed from Julia).
 const MIRROR_SETUP      = get(ENV, "MIRROR_SETUP", "ismip7")
 const YELMO_NML_ISMIP7  = joinpath(RUN_DIR, "Antarctica_ismip7_mirror.nml")
-const ISMIP7_RESTART    = get(ENV, "ISMIP7_RESTART",
-                              joinpath(homedir(), "yelmox/output/ismip7_ant/j32_ours/restart-30.000-kyr/yelmo_restart.nc"))
+const ISMIP7_RESTART_DEFAULT = Dict(
+    "ANT-32KM" => joinpath(homedir(), "yelmox/output/ismip7_ant/j32_ours/restart-30.000-kyr/yelmo_restart.nc"),
+    "ANT-16KM" => "/albedo/work/user/taange001/yelmox_output/ismip7_ant/spinup_ANT-16KM_javi/seg3/restart-15.000-kyr/yelmo_restart.nc")
+const ISMIP7_RESTART    = get(ENV, "ISMIP7_RESTART", ISMIP7_RESTART_DEFAULT[ANT_GRID])
 
 # Mirror-only workaround: YelmoMirror's Fortran-side yelmo_init cannot safely be called a
 # second time in the same process when building from a file-based grid (grid=nothing, as
@@ -378,6 +385,7 @@ set externally when coupled."""
 function mirror_nml_ismip7(; external_neff::Bool, restart = get(ENV, "YELMO_RESTART", ISMIP7_RESTART))
     txt = read(YELMO_NML_ISMIP7, String)
     txt = _nml_set(txt, "yelmo", "restart", restart)
+    txt = _nml_set(txt, "yelmo", "grid_name", ANT_GRID)
     txt = _nml_set(txt, "ytherm", "method", "enth")
     txt = _nml_set(txt, "ytherm", "basal_bc_method", "capacity")
     txt = _nml_set(txt, "ytherm", "cap_source", external_neff ? "hyd" : "till")
@@ -436,13 +444,15 @@ const K24_KAPPA     = Symbol(get(ENV, "K24_KAPPA", "hard"))
 const K24_KAPPA_BED = get(ENV, "K24_KAPPA_BED", "pd")
 K24_KAPPA_BED in ("pd", "now") || error("K24_KAPPA_BED must be 'pd' or 'now', got '$K24_KAPPA_BED'")
 # Present-day bed for K24_KAPPA_BED=pd. YelmoMirror cannot read dta%pd%z_bed (the C API has no
-# dta_pd_z_bed getter, the Julia field is never filled), so a Mirror driver sets this from the
-# observation file Yelmo loads it from.
+# dta_pd_z_bed getter, the Julia field is never filled), so on Mirror it is Yelmo's reference bed
+# bnd%z_bed_ref (the observed bed after Yelmo's topography initialisation, before any isostatic
+# change), taken the first time it is needed; a driver may set it beforehand (Antarctica_k24_spinup.jl
+# does, cross-checked against the observation file).
 const K24_PD_BED = Ref{Union{Nothing, Matrix{Float64}}}(nothing)
 function _kappa_bed(yelmo)
     K24_KAPPA_BED == "now" && return Float64.(interior(yelmo.bnd.z_bed, :, :, 1))
     K24_PD_BED[] !== nothing && return K24_PD_BED[]
-    BACKEND == "mirror" && error("K24_KAPPA_BED=pd on YelmoMirror: set K24_PD_BED[] to the present-day bed")
+    BACKEND == "mirror" && return (K24_PD_BED[] = Float64.(interior(yelmo.bnd.z_bed_ref, :, :, 1)))
     return Float64.(interior(yelmo.dta.pd_z_bed, :, :, 1))
 end
 _kappa(yelmo) = FastHydrology.initialize_κ(yelmo.g.Nx, yelmo.g.Ny, _kappa_bed(yelmo); bed_rheology = K24_KAPPA)
@@ -460,7 +470,7 @@ _acy(f, Ny) = (a = interior(f, :, :, 1); size(a, 2) == Ny + 1 ? a[:, 2:end] : a)
 _ub_faces(yelmo) = (perYear2perSecond.(_acx(yelmo.dyn.ux_b, yelmo.g.Nx)), perYear2perSecond.(_acy(yelmo.dyn.uy_b, yelmo.g.Ny)))
 _friction_discretization(yelmo) = K24_FRICTION == "cell" ? CellCentredFriction() :
     StaggeredFriction(_ub_faces(yelmo)...; quadrature = K24_FRICTION == "nodes")
-const K24_SIGMAT = parse(Float64, get(ENV, "K24_SIGMAT", "0.0"))   # floor N >= sigmat * overburden; 0: no floor
+const K24_N_MIN = parse(Float64, get(ENV, "K24_N_MIN", "0.0"))   # floor N_inf >= N_min [Pa] (FastHydrology 3: absolute, replaced the fractional sigmat); 0: no floor
 const K24_KAMB86 = parse(Float64, get(ENV, "K24_KAMB86", "0.0"))   # Kamb & Echelmeyer (1986) coupling length [ice thicknesses]; 0: off
 # Frozen bed (K24_FROZEN_BED = T'_b threshold [K]; default none). K24 has no frozen bed and routes water under any
 # grounded ice. With a threshold, cells with T'_b below it leave K24's routing domain (water cannot pass; water that
@@ -565,9 +575,11 @@ function build_hydrology_sim_K24(yelmo)
     grid  = ArrayHydroGrid(Nx, Ny, xlims, ylims; T = T)
     sliding_law = K24_SLIDING == "field" ? PrescribedFieldSlidingLaw(grid, T.(interior(yelmo.dyn.taub, :, :, 1))) :
                                            NoFrictionSlidingLaw()
+    # FastHydrology wants every field in the grid's float type; YelmoMirror hands Float64 arrays back
+    abs_v_b, A_visc, G, q_T, i_eb = T.(abs_v_b), T.(A_visc), T.(G), T.(q_T), T.(i_eb)
     model = KazmierczakHydroModel(grid, kappa, abs_v_b, A_visc, G, q_T; i_eb = i_eb, rho_i = RHO_I, L_w = L_ICE,
                                   coupling_length_kamb86 = coupling_length_kamb86, fill_iters = fill_iters,
-                                  sliding_law = sliding_law, sigmat = K24_SIGMAT,
+                                  sliding_law = sliding_law, N_min = K24_N_MIN,
                                   friction_discretization = _friction_discretization(yelmo))
     state = HydroState(grid, HydroMask(mask), h, b)
     return SteadyStateSimulation(model, grid, state)
@@ -643,7 +655,7 @@ end
 function FastHydrology_to_Yelmo_K24!(yelmo, sim)
     yelmo.dyn.N_eff .= sim.state.N   # effective pressure
     _post_N!(view(interior(yelmo.dyn.N_eff), :, :, 1), yelmo, sim)   # dry frozen bed, wetness blend, time relaxation
-    yelmo.thrm.H_w  .= sim.state.W   # subglacial water thickness
+    # W is not handed over: no Yelmo physics reads it here (see FastHydrology_to_Yelmo_Shakti!)
     C_frz = FastHydrology.freeze_on_capacity!(zeros(size(interior(yelmo.dyn.N_eff, :, :, 1))), sim.model, sim.grid, sim.state)
     pass = _pass_through_cells(yelmo)
     pass === nothing || (C_frz[pass] .= 0)
@@ -753,16 +765,17 @@ function main()
 
     @info "Running FastHydrology coupling smoke test..." backend=BACKEND dt_yr=DT_YR time_end_yr=TIME_END_YR
 
-    plot_title_list    = ["No coupling", "K24 coupling", "HAB coupling", "Shakti coupling"]
+    plot_title_list    = ["No coupling", "K24 coupling", "HAB coupling", "Shakti coupling", "Aguamenti coupling"]
     # external_neff must match each branch's coupling: false for "No coupling" (nothing pushes
     # N_eff, so Yelmo's own till closure must stay active), true for the three hydrology-coupled
     # branches (see build_yelmo_parameters / setup_yelmo).
-    external_neff_list = [false, true, true, true]
+    external_neff_list = [false, true, true, true, true]
     make_coupling_list = [
         yelmo -> NoCoupling(),
         yelmo -> CoupledHydrology(build_hydrology_sim_K24(yelmo)),
         yelmo -> CoupledHydrology(build_hydrology_sim_HAB(yelmo)),
         yelmo -> CoupledHydrology(build_hydrology_sim_Shakti(yelmo, DT_SHAKTI_YR); frozen_bed_threshold = FROZEN_BED_THRESHOLD),
+        yelmo -> CoupledHydrology(build_hydrology_sim_Aguamenti(yelmo)),
     ]
 
     # See BRANCH_SEL's definition above: unset runs all four branches in this one process

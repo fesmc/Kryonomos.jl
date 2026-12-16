@@ -44,7 +44,7 @@
 ##                    state (the restarts written here hold no isostasy state)
 ##   YELMO_INPUT_DIR  input/ of the yelmo build libyelmo_c_api.so came from
 ##   YELMOX_CAPI_DIR  see yelmox_capi.jl
-## plus the K24 knobs of Antarctica_yelmo-fasthydrology.jl (K24_KAPPA, K24_FRICTION, K24_SIGMAT, ...);
+## plus the K24 knobs of Antarctica_yelmo-fasthydrology.jl (K24_KAPPA, K24_FRICTION, K24_N_MIN, ...);
 ## FASTHYDRO_BACKEND must be "mirror".
 
 ENV["KRYO_NO_MAIN"] = "1"
@@ -348,7 +348,7 @@ function setup()
     cd(SPIN_RUNDIR)
     nml = parse_nml_file(nmlfile)
     o = load_opt(nml)
-    @info "K24 spin-up" SPIN_HYDRO REF_DIR SPIN_RUNDIR T_END K24_RELAX_QT K24_TAU_N K24_TAU_SRC K24_HOLD K24_W_SAT K24_COLD_ABSORB K24_FREEZE_DEMAND K24_FROZEN_BED K24_FROZEN_HYST SPIN_CB_INIT SPIN_CF_REF K24_KAPPA K24_KAPPA_BED K24_FRICTION K24_SIGMAT K24_KAMB86 K24_UB_HOOK K24_SLIDING K24_A_BASAL G_SOURCE opt = o
+    @info "K24 spin-up" SPIN_HYDRO REF_DIR SPIN_RUNDIR T_END K24_RELAX_QT K24_TAU_N K24_TAU_SRC K24_HOLD K24_W_SAT K24_COLD_ABSORB K24_FREEZE_DEMAND K24_FROZEN_BED K24_FROZEN_HYST SPIN_CB_INIT SPIN_CF_REF K24_KAPPA K24_KAPPA_BED K24_FRICTION K24_N_MIN K24_KAMB86 K24_UB_HOOK K24_SLIDING K24_A_BASAL G_SOURCE opt = o
 
     p = YelmoMirrorParameters("k24spin")
     t0 = isempty(SPIN_START) ? 0.0 :

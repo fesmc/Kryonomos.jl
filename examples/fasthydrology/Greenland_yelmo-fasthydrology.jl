@@ -425,7 +425,7 @@ end
 """Copy FastHydrology outputs → Yelmo boundary fields (K24)."""
 function FastHydrology_to_Yelmo_K24!(yelmo, sim)
     yelmo.dyn.N_eff .= sim.state.N   # effective pressure
-    yelmo.thrm.H_w  .= sim.state.W   # subglacial water thickness
+    # W is not handed over: no Yelmo physics reads it here (see FastHydrology_to_Yelmo_Shakti!)
     C_frz = FastHydrology.freeze_on_capacity!(zeros(size(interior(yelmo.dyn.N_eff, :, :, 1))), sim.model, sim.grid, sim.state)
     _push_exchange!(yelmo; C_frz = C_frz, Q_diss = Array(sim.model.Q_diss))
 end

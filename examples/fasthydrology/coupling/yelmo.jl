@@ -39,7 +39,7 @@ end
 
 """Build a fresh, initialized Yelmo model (same recipe every time, so runs start from the same t=0
 state). `external_neff` must match whatever the coupling built from the returned model will do:
-`true` for a branch that pushes hydrology-derived N_eff every step (K24/HAB/Shakti), `false` for
+`true` for a branch that pushes hydrology-derived N_eff every step (K24/HAB/Shakti/Aguamenti), `false` for
 "No coupling" (see `build_yelmo_parameters`/`build_yelmo_parameters_mirror`).
 
 Dispatches on the global `BACKEND` ("yelmo" or "mirror"). The N_eff bootstrap seed below applies

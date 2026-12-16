@@ -84,7 +84,7 @@ _shakti_qb_kw() = SHAKTI_QB == "yelmo" ? (frictional_heat_abs = :face, frictiona
 # every Picard solve hits its iteration cap (GRL-16, A100: 500 its, 2.3 s/step; with the mask 6-9 its,
 # 0.03 s/step; a -1 K threshold does not help, the trouble is in the barely-cold cells). T_prime_b <= 0, so
 # threshold + hysteresis must stay <= 0 or frozen cells never thaw. Thawing needs b_min > 0 (SHAKTI_B_MIN).
-# "none" keeps Shakti's mask the one `_shakti_mask` gives. K24/HAB have no frozen bed and ignore it.
+# "none" keeps Shakti's mask the one `_shakti_mask` gives. K24/HAB have no frozen bed and ignore it; Aguamenti uses it as its cold mask.
 const FROZEN_BED_THRESHOLD  = (v = get(ENV, "FROZEN_BED_THRESHOLD", "-0.1"); v == "none" ? nothing : parse(Float64, v))
 const FROZEN_BED_HYSTERESIS = parse(Float64, get(ENV, "FROZEN_BED_HYSTERESIS", "0.05"))
 FROZEN_BED_THRESHOLD !== nothing && FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS > 0 &&
@@ -233,7 +233,8 @@ function build_hydrology_sim_Shakti(yelmo, dt_yr)
     Shakti.set_ieb_external!(state, _shakti_ieb(yelmo))
     _shakti_zbH[] = copyto!(similar(state.zs), Array(_shakti_zbH[]))   # on Shakti's device and float type
 
-    ps = Shakti.PicardSolver(500, 1e-6, _shakti_linear_solver(grid), grid)
+    # SHAKTI_PICARD_ITERS: Picard iteration cap (default 500)
+    ps = Shakti.PicardSolver(parse(Int, get(ENV, "SHAKTI_PICARD_ITERS", "500")), 1e-6, _shakti_linear_solver(grid), grid)
     # tsteps (1) only matters for Shakti.run!'s own loop; the coupling drives Shakti with FastHydrology.step!.
     shakti_sim = Shakti.Simulation(grid, state, 1, dt_yr * SEC_YEAR, p, mi, sl;
                                    ps = ps, sheet = _shakti_sheet(), gap_scheme = _shakti_gap_scheme())
@@ -280,12 +281,18 @@ function update_frozen_bed!(shakti_sim, yelmo)
 end
 
 # FREEZE_DRY_DEFICIT (default 1): a GROUNDED cell whose gap is at Shakti's floor b_min and whose bed
-# loses heat (G + Q_b - q_T < 0) is frozen too. It has no water to freeze and no inflow (all its faces
-# have b ~ b_min, K ~ b^3 ~ 0), yet its row still carries the freeze-on sink: the head has no fixed
-# point short of dropping below its neighbours to draw water in, and creeps a few mm per Picard
-# iteration (AIS-16, day 43: one cell, rel stuck at 1.01e-6 > tol 1e-6 for 500 iterations).
-# Physically it is a cold, dry bed, so it gets the frozen-bed treatment (N = overburden); it thaws
-# through update_frozen_mask! and stays thawed once its heat budget is positive.
+# loses heat (G + Q_b - q_T < 0) is frozen too (N = overburden, out of the head solve). Without it
+# Shakti's Picard solve can stall on such a cell: its freeze-on sink stays at the capacity limit while
+# its faces (K ~ b^3, b ~ b_min) carry almost no inflow, and its head creeps down a few mm per
+# iteration. AIS-16 (YelmoMirror, 1-day steps, 2026-12-16): one cell on day 43, rel stuck at 1.01e-6
+# > tol 1e-6, still not converged after 50000 iterations (SHAKTI_PICARD_ITERS); with the rule all 365
+# days converge (at most 313 iterations). Physically such a cell is a dry bed at the melting point
+# that cannot refreeze anything (C_frz ~ 0), so Yelmo cools it and update_frozen_mask! would freeze it
+# anyway; the rule does that before the solve. It is not small: at day 42 it held ~500 more cells frozen
+# (~4.5% of the GROUNDED area) and the median basal speed was ~8% lower than without it. It thaws through
+# update_frozen_mask! and is frozen again while its heat budget stays negative. The proper fix is in
+# Shakti's head solver (a Newton slope or line search across the capacity-limited freeze-on); until
+# then this keeps the coupled run converging.
 const FREEZE_DRY_DEFICIT = get(ENV, "FREEZE_DRY_DEFICIT", "1") == "1"
 
 """Freeze GROUNDED cells with b <= b_min (to 1e-6 relative) and G + Q_b - q_T < 0. Returns the count."""

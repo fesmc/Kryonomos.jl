@@ -8,12 +8,12 @@
 abstract type HydrologyCoupling end
 
 """Fully coupled: Yelmo ↔ FastHydrology exchange each timestep. `S` is whichever FastHydrology
-simulation type (`SteadyStateSimulation{KazmierczakHydroModel}`, `SteadyStateSimulation{HABHydroModel}`,
+simulation type (`SteadyStateSimulation{KazmierczakHydroModel}`, `SteadyStateSimulation{HABHydroModel}`, `SteadyStateSimulation{AguamentiHydroModel}`,
 or `TimeSimulation{ShaktiHydroModel}`) `build_hydrology_sim_*` below produced -- `couple_step!`
 dispatches on `sim.model`'s type to run the right coupling for whichever one is active.
 
 `frozen_bed_threshold`: see [`FROZEN_BED_THRESHOLD`](@ref)'s own definition above (a `T_prime_b` threshold in K, or `nothing`) -- forwarded to
-`couple_step!` every step (only the Shakti method does anything with it)."""
+`couple_step!` every step (Shakti uses it for its frozen-bed mask; Aguamenti reads FROZEN_BED_THRESHOLD directly for its cold mask; K24/HAB ignore it)."""
 struct CoupledHydrology{S, FB} <: HydrologyCoupling
     sim::S
     frozen_bed_threshold::FB

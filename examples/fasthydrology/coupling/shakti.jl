@@ -216,6 +216,7 @@ function build_hydrology_sim_Shakti(yelmo, dt_yr)
                                outflow_only_land = outflow_only, outflow_only_ocean = outflow_only,
                                T_freeze = FROZEN_BED_THRESHOLD === nothing ? -1.0 : FROZEN_BED_THRESHOLD,
                                T_hysteresis = FROZEN_BED_HYSTERESIS, freeze_closed_patches = true,
+                               (isfinite(SHAKTI_HELD_SLOPE_CAP) ? (; held_slope_cap = SHAKTI_HELD_SLOPE_CAP) : (;))..., # needs Shakti >= 70f19e5
                                _shakti_qb_kw()...)
     FROZEN_BED_THRESHOLD !== nothing && p.b_min <= 0 &&
         @warn "FROZEN_BED_THRESHOLD is set but Shakti's b_min = $(p.b_min) (<= 0): thawed cells are reseeded at b = 0 and can diverge. Set SHAKTI_B_MIN > 0."
@@ -294,6 +295,15 @@ end
 # Shakti's head solver (a Newton slope or line search across the capacity-limited freeze-on); until
 # then this keeps the coupled run converging.
 const FREEZE_DRY_DEFICIT = get(ENV, "FREEZE_DRY_DEFICIT", "1") == "1"
+
+# SHAKTI_HELD_SLOPE_CAP (default Inf, off): Shakti's held_slope_cap, the real fix for the stall above. A filled
+# cell whose gap is held at b_min takes the unclamped gap update's Newton slope in its head row; at a dry freezing
+# cell that slope is ~1e7 times its neighbour coupling, so each Picard iteration moved the head only mm. Capped at
+# c times that coupling, each iteration closes at least 1/(1 + c) of the remaining step: the day-43 replay
+# converged in 11 iterations (caps 0.1 to 10 alike). With FREEZE_DRY_DEFICIT=0 and SHAKTI_HELD_SLOPE_CAP=1 the
+# AIS-16 year ran all 365 days on cuDSS, 363 converged (days 362-363 hit the 500-iteration cap, under study), so
+# FREEZE_DRY_DEFICIT stays the default for now.
+const SHAKTI_HELD_SLOPE_CAP = parse(Float64, get(ENV, "SHAKTI_HELD_SLOPE_CAP", "Inf"))
 
 """Freeze GROUNDED cells with b <= b_min (to 1e-6 relative) and G + Q_b - q_T < 0. Returns the count."""
 function freeze_dry_deficit!(shakti_sim)

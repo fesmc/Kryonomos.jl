@@ -99,13 +99,17 @@ end
 
 # ── Mask, construction, exchange ─────────────────────────────────────────────
 
+"""Yelmo's sea level [m], the datum of z_bed: the sea surface above Shakti's OCEAN cells (their water pressure
+and fixed head). Yelmo's varies in space (regional sea level of the restart)."""
+_z_sl(yelmo) = Array{Float64}(interior(yelmo.bnd.z_sl, :, :, 1))
+
 """Shakti's mask from Yelmo's current state. GROUNDED where Yelmo solves a grounded basal column:
 fully ice-covered (f_ice == 1), mostly grounded (f_grnd >= 0.5) and with a dynamic column H_ice_dyn
 (which carries partly covered front and grounding-line cells as full columns) thicker than
 ytherm.H_ice_thin -- Yelmo's own test for solving the column, so the two models book melt over the
 same area. Partly grounded cells (0 < f_grnd < 1) take Yelmo's mixed T_pmp/T_shlf basal condition,
 not the capacity rule; the majority-grounded ones are kept so grounding-line water drains to the
-ocean. Elsewhere OCEAN (bed below sea level) or LAND, the domain edge OTHER_BASIN (closed boundary),
+ocean. Elsewhere OCEAN (bed below Yelmo's sea level z_sl) or LAND, the domain edge OTHER_BASIN (closed boundary),
 and an isolated GROUNDED cell (no GROUNDED neighbour) OTHER_BASIN too: all its face conductances
 vanish, so its matrix row would be zero and the head system singular."""
 function _shakti_mask(yelmo)
@@ -114,11 +118,12 @@ function _shakti_mask(yelmo)
     f_grnd = interior(yelmo.tpo.f_grnd, :, :, 1)
     H      = interior(yelmo.tpo.H_ice_dyn, :, :, 1)
     zb     = interior(yelmo.bnd.z_bed, :, :, 1)
+    z_sl   = interior(yelmo.bnd.z_sl, :, :, 1)
     H_thin = hasproperty(yelmo.p.ytherm, :H_ice_thin) ? yelmo.p.ytherm.H_ice_thin : 10.0   # Yelmo default
     mask = fill(Shakti.OTHER_BASIN, Nx, Ny)
     for j in 1:Ny, i in 1:Nx
         mask[i, j] = (f_ice[i, j] == 1 && f_grnd[i, j] >= 0.5 && H[i, j] > H_thin) ? Shakti.GROUNDED :
-                     zb[i, j] < 0 ? Shakti.OCEAN : Shakti.LAND
+                     zb[i, j] < z_sl[i, j] ? Shakti.OCEAN : Shakti.LAND
     end
     mask[[1, Nx], :] .= Shakti.OTHER_BASIN
     mask[:, [1, Ny]] .= Shakti.OTHER_BASIN
@@ -203,7 +208,8 @@ function build_hydrology_sim_Shakti(yelmo, dt_yr = dt_shakti_yr())
     zs    = _shakti_zbH[] .+ gap0   # H = zs - zb - b = H_ice
     state = Shakti.State(grid)
     Shakti.set_initial_conditions!(state, grid, p, sl, mask, _shakti_A(yelmo), zb, zs, gap0, G,
-                                   _shakti_ub_x(yelmo), _shakti_ub_y(yelmo), ieb, taub_x, taub_y)
+                                   _shakti_ub_x(yelmo), _shakti_ub_y(yelmo), ieb, taub_x, taub_y;
+                                   z_sl = _z_sl(yelmo))   # Yelmo's sea level, per cell (needs Shakti's set_sea_level!)
     copyto!(state.q_T, Array(_q_T(yelmo)))
     Shakti.set_ieb_external!(state, _shakti_ieb(yelmo))
     _shakti_zbH[] = copyto!(similar(state.zs), Array(_shakti_zbH[]))   # on Shakti's device and float type
@@ -225,6 +231,7 @@ function Yelmo_to_FastHydrology_Shakti!(shakti_sim, yelmo)
     s = shakti_sim.state
     # copyto! (not .=) so the same code fills CPU or GPU state arrays
     copyto!(s.zb, Array(interior(yelmo.bnd.z_bed, :, :, 1)))
+    Shakti.set_sea_level!(s, _z_sl(yelmo))
     _shakti_zbH[] = copyto!(similar(s.zs), Array(_yelmo_zbH(yelmo)))
     copyto!(s.A_visc, Array(_shakti_A(yelmo)))
     copyto!(s.ub_x, Array(_shakti_ub_x(yelmo)))

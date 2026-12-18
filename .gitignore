@@ -29,6 +29,7 @@ JuliaLocalPreferences.toml
 
 # Output files generated in the test folder, so ignore test by default
 test/run*
+!test/runtests.jl
 examples/run*
 examples/plots/
 */ice_data

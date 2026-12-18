@@ -11,21 +11,21 @@
 #   Aguamenti -> Yelmo: N_eff (Aguamenti's sliding pressure), and for the capacity basal BC the
 #                       freeze-on capacity C_frz (water routed into a cell, which a cold cell
 #                       refreezes) and the dissipation heat Q_diss.
-# Needs from the driver: _fh_mask, _G, _q_T, _melt_int, _kappa, _A_visc, _push_exchange!, RHO_I, L_ICE.
+# The bed type kappa (0 hard, 1 soft) is the driver's: build_hydrology_sim_Aguamenti(yelmo; kappa).
 
-const AGUAMENTI_UB_HOOK = get(ENV, "AGUAMENTI_UB_HOOK", "1") == "1"   # re-evaluate N in every DIVA iteration (Mirror)
-
-"""Cold (frozen) base for Aguamenti: T'_b below FROZEN_BED_THRESHOLD [K] on grounded ice; none when
-the threshold is `nothing`."""
+"""Cold (frozen) base for Aguamenti: T'_b below `settings().frozen_bed_threshold` [K] on grounded ice; none
+when the threshold is `nothing`."""
 function _aguamenti_cold(yelmo)
     T = interior(yelmo.thrm.T_prime_b, :, :, 1)
-    FROZEN_BED_THRESHOLD === nothing && return zeros(Float64, size(T))
-    return Float64.(T .< FROZEN_BED_THRESHOLD)
+    thr = settings().frozen_bed_threshold
+    thr === nothing && return zeros(Float64, size(T))
+    return Float64.(T .< thr)
 end
 
 """Build a SteadyStateSimulation wrapping AguamentiHydroModel (Float64) from `yelmo`'s current
-fields, and put it in its steady state (the cold start of the prognostic N_t and chi)."""
-function build_hydrology_sim_Aguamenti(yelmo)
+fields, and put it in its steady state (the cold start of the prognostic N_t and chi). `kappa` is the bed
+type on Yelmo's grid (0: hard, 1: soft; e.g. FastHydrology.initialize_κ)."""
+function build_hydrology_sim_Aguamenti(yelmo; kappa::AbstractMatrix)
     T = Float64
     Nx, Ny = yelmo.g.Nx, yelmo.g.Ny
     xlims  = (0, T(yelmo.g.Δxᶜᵃᵃ * Nx))
@@ -39,7 +39,7 @@ function build_hydrology_sim_Aguamenti(yelmo)
     G       = T.(_G(yelmo))
     q_T     = T.(_q_T(yelmo))
     i_eb    = T.(perYear2perSecond.(_melt_int(yelmo) .* RHO_I))
-    kappa   = T.(_kappa(yelmo))
+    kappa   = T.(kappa)
 
     grid  = ArrayHydroGrid(Nx, Ny, xlims, ylims; T = T)
     model = AguamentiHydroModel(grid, kappa, abs_v_b, A_visc, G, q_T;
@@ -84,7 +84,7 @@ end
 takes N [Pa] back; Aguamenti re-evaluates the flux balance with the routing of this step held
 (FastHydrology.N_from_ub!)."""
 function install_ub_hook!(coupling::CoupledHydrology{<:SteadyStateSimulation{<:AguamentiHydroModel}}, yelmo)
-    (AGUAMENTI_UB_HOOK && BACKEND == "mirror") || return nothing
+    (settings().aguamenti_ub_hook && is_mirror(yelmo)) || return nothing
     sim = coupling.sim
     Yelmo.yelmo_set_neff_callback!(yelmo, function (N_eff, uxy_b)
         sim.state.h .= interior(yelmo.tpo.H_ice, :, :, 1)

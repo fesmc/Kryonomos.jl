@@ -1,11 +1,8 @@
 # ── Yelmo <-> Shakti two-way coupling (Shakti >= 1.0, through FastHydrology's ShaktiHydroModel) ──
 #
-# Shared by Greenland_yelmo-fasthydrology.jl and Antarctica_yelmo-fasthydrology.jl, which `include`
-# this file (as coupling/shakti.jl). It uses these globals of the including driver (looked up when the functions run):
-#   BACKEND                 "yelmo" (Julia YelmoModel) or "mirror" (YelmoMirror, Fortran)
-#   RHO_I, RHO_W, L_ICE     the driver's copies of Yelmo's &phys constants (checked against the model)
-#   _G, _q_T, _melt_int     basal heat from below, heat conducted into the ice, englacial drainage
-#   _push_exchange!         hands C_frz, Q_diss, Q_sens to Yelmo's capacity basal BC (Mirror only)
+# Settings (see `Settings`): dt_shakti_hours, dt_yelmo_yr, time_end_shakti_days, shakti_sheet, shakti_solver,
+# shakti_qb, frozen_bed_threshold/hysteresis, held_slope_cap, b_max, b_min, N_min, mdot_potential, outflow_only,
+# picard_iters.
 #
 # Units. Yelmo is year-based (m/yr, Pa^-3 yr^-1), Shakti SI. Every per-year field crossing here is
 # converted with Yelmo's own year, SEC_YEAR = &phys sec_year (365.2422 d), not FastHydrology's
@@ -18,22 +15,14 @@
 # (only the enthalpy solver has the capacity rule that reads C_frz and Q_wat = Q_diss + Q_sens;
 # the temp solver uses its W_til bucket and ignores both). `_check_mirror_coupling` enforces it.
 
-# ── Configuration (environment) ──────────────────────────────────────────────
+# ── Configuration ────────────────────────────────────────────────────────────
 
-"""Yelmo's year [s] (&Earth sec_year, YelmoConstants.sec_year); `_check_yelmo_constants` asserts
-the model agrees."""
-const SEC_YEAR = 31556926.0
-_peryr2pers(x) = x / SEC_YEAR
+_peryr2pers(x) = x / SEC_YEAR   # Yelmo's year, SEC_YEAR (`_check_yelmo_constants` asserts the model agrees)
 
-# Shakti is prognostic with its own stable step (hours): Shakti steps every DT_SHAKTI_HOURS and Yelmo
-# only every DT_YELMO_YR (each YelmoMirror step! syncs every field both ways, and the ice changes on
-# that timescale anyway). At DT_YELMO_YR = 0.1 yr the N -> friction -> melt -> N loop is a 2-step
+# Shakti is prognostic with its own stable step (hours): Shakti steps every dt_shakti_hours and Yelmo
+# only every dt_yelmo_yr (each YelmoMirror step! syncs every field both ways, and the ice changes on
+# that timescale anyway). At dt_yelmo_yr = 0.1 yr the N -> friction -> melt -> N loop is a 2-step
 # cycle, at 0.05 yr damped, at 0.02 yr gone (GrIS16).
-const DT_SHAKTI_HOURS      = get(ENV, "DT_SHAKTI_HOURS", "2.0")
-const DT_SHAKTI_YR         = parse(Float64, DT_SHAKTI_HOURS) * 3600 / SEC_YEAR
-const DT_YELMO_YR          = parse(Float64, get(ENV, "DT_YELMO_YR", "0.02"))
-const TIME_END_SHAKTI_DAYS = get(ENV, "TIME_END_SHAKTI_DAYS", "5.0")
-const TIME_END_SHAKTI_YR   = parse(Float64, TIME_END_SHAKTI_DAYS) * 86400 / SEC_YEAR
 
 # The sheet (Shakti.Sheet bundles cavity filling, uplift, hydraulic potential and gap coupling):
 #   "glads2"          (default) GlaDS2Sheet(): unfilled cavities and ice uplift (free surface),
@@ -41,29 +30,21 @@ const TIME_END_SHAKTI_YR   = parse(Float64, TIME_END_SHAKTI_DAYS) * 86400 / SEC_
 #   "shakti"          ShaktiSheet(): filled cavities, p_w may leave [0, p_o]
 #   "shakti_original" ShaktiSheet(original = true) with ExplicitGapScheme(): the original SHAKTI
 #                     equations (bed potential, explicit gap coupling, two-way outlets)
-const SHAKTI_SHEET = lowercase(get(ENV, "SHAKTI_SHEET", "glads2"))
-SHAKTI_SHEET in ("glads2", "shakti", "shakti_original") ||
-    error("SHAKTI_SHEET must be \"glads2\", \"shakti\" or \"shakti_original\", got \"$SHAKTI_SHEET\"")
-haskey(ENV, "CAVITY_FILLING") && error("CAVITY_FILLING is gone (Shakti 1.0): the cavity filling is part of the " *
-    "sheet. Use SHAKTI_SHEET=glads2 (unfilled cavities, the default) or SHAKTI_SHEET=shakti (filled cavities).")
-haskey(ENV, "SHAKTI_CLAMP_BUDGET") && error("SHAKTI_CLAMP_BUDGET is gone: Shakti 1.0 always books the water of a " *
-    "b_max/b_min clamp in the head rows (cavity_head_terms).")
-
-_shakti_sheet() = SHAKTI_SHEET == "glads2" ? Shakti.GlaDS2Sheet() :
-                  Shakti.ShaktiSheet(original = SHAKTI_SHEET == "shakti_original")
-_shakti_gap_scheme() = SHAKTI_SHEET == "shakti_original" ? Shakti.ExplicitGapScheme() : Shakti.FullyImplicitGapScheme()
+_shakti_sheet(s = settings()) = s.shakti_sheet == "glads2" ? Shakti.GlaDS2Sheet() :
+                                Shakti.ShaktiSheet(original = s.shakti_sheet == "shakti_original")
+_shakti_gap_scheme(s = settings()) = s.shakti_sheet == "shakti_original" ? Shakti.ExplicitGapScheme() :
+                                                                          Shakti.FullyImplicitGapScheme()
 
 # Linear solver of the head equation. The GlaDS-2 sheet's faces (ImplicitUpwind) make the matrix
 # non-symmetric: "lu" (CPU, default), "cudss" (GPU LU) or "bicgstab" (matrix-free). "cholesky" and
 # "cg_mf" need a symmetric matrix (SHAKTI_SHEET=shakti*); Shakti refuses them otherwise.
-const SHAKTI_SOLVER = lowercase(get(ENV, "SHAKTI_SOLVER", "lu"))
-function _shakti_linear_solver(grid)
-    SHAKTI_SOLVER == "lu"       && return Shakti.LUDirectSolver(grid)
-    SHAKTI_SOLVER == "cudss"    && return Shakti.CUDSSDirectSolver(grid)
-    SHAKTI_SOLVER == "bicgstab" && return Shakti.BiCGStabIterativeSolver(grid)
-    SHAKTI_SOLVER == "cholesky" && return Shakti.CholeskyDirectSolver(grid)
-    SHAKTI_SOLVER == "cg_mf"    && return Shakti.CGIterativeSolver(grid, Shakti.MatrixFreeLinearSystem)
-    error("SHAKTI_SOLVER = $SHAKTI_SOLVER (use \"lu\", \"cudss\", \"bicgstab\", \"cholesky\" or \"cg_mf\")")
+function _shakti_linear_solver(grid, solver = settings().shakti_solver)
+    solver == "lu"       && return Shakti.LUDirectSolver(grid)
+    solver == "cudss"    && return Shakti.CUDSSDirectSolver(grid)
+    solver == "bicgstab" && return Shakti.BiCGStabIterativeSolver(grid)
+    solver == "cholesky" && return Shakti.CholeskyDirectSolver(grid)
+    solver == "cg_mf"    && return Shakti.CGIterativeSolver(grid, Shakti.MatrixFreeLinearSystem)
+    error("SHAKTI_SOLVER = $solver (use \"lu\", \"cudss\", \"bicgstab\", \"cholesky\" or \"cg_mf\")")
 end
 
 # Frictional heat Q_b from the face products u_b*tau_b. "yelmo" (default): Shakti's frictional_heat_abs = :face,
@@ -71,29 +52,24 @@ end
 # wholly to its GROUNDED cell -- so the two models book the same friction work (Yelmo owns the momentum balance).
 # One difference stays: at a grounding-line face Yelmo gives the floating cell half, Shakti (OCEAN there, no sheet)
 # gives it all to the grounded cell. "shakti": Shakti's defaults (:cell, :half), the local heat density of v1.0.0.
-const SHAKTI_QB = lowercase(get(ENV, "SHAKTI_QB", "yelmo"))
-SHAKTI_QB in ("yelmo", "shakti") || error("SHAKTI_QB must be \"yelmo\" or \"shakti\", got \"$SHAKTI_QB\"")
-_shakti_qb_kw() = SHAKTI_QB == "yelmo" ? (frictional_heat_abs = :face, frictional_heat_margin = :full) :
-                                         (frictional_heat_abs = :cell, frictional_heat_margin = :half)
+_shakti_qb_kw(s = settings()) = s.shakti_qb == "yelmo" ? (frictional_heat_abs = :face, frictional_heat_margin = :full) :
+                                                (frictional_heat_abs = :cell, frictional_heat_margin = :half)
 
 # Dynamic frozen bed (default on, -0.1 K): a Float64 is Shakti's T_freeze [K of T_prime_b]: each coupling
-# step a GROUNDED cell freezes once T_prime_b < FROZEN_BED_THRESHOLD and a FROZEN_BED cell thaws once
-# T_prime_b >= FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS (`Shakti.update_frozen_mask!`). Frozen cells are dry
+# step a GROUNDED cell freezes once T_prime_b < frozen_bed_threshold and a FROZEN_BED cell thaws once
+# T_prime_b >= frozen_bed_threshold + frozen_bed_hysteresis (`Shakti.update_frozen_mask!`). Frozen cells are dry
 # and out of the head solve (N = overburden). Without the mask, cold cells where Yelmo's conductive heat flux
 # exceeds G + Q_b refreeze (mdot < 0) with no water to freeze; Shakti's head is then ill-determined there and
 # every Picard solve hits its iteration cap (GRL-16, A100: 500 its, 2.3 s/step; with the mask 6-9 its,
 # 0.03 s/step; a -1 K threshold does not help, the trouble is in the barely-cold cells). T_prime_b <= 0, so
-# threshold + hysteresis must stay <= 0 or frozen cells never thaw. Thawing needs b_min > 0 (SHAKTI_B_MIN).
-# "none" keeps Shakti's mask the one `_shakti_mask` gives. K24/HAB have no frozen bed and ignore it; Aguamenti uses it as its cold mask.
-const FROZEN_BED_THRESHOLD  = (v = get(ENV, "FROZEN_BED_THRESHOLD", "-0.1"); v == "none" ? nothing : parse(Float64, v))
-const FROZEN_BED_HYSTERESIS = parse(Float64, get(ENV, "FROZEN_BED_HYSTERESIS", "0.05"))
-FROZEN_BED_THRESHOLD !== nothing && FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS > 0 &&
-    error("FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS = $(FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS) > 0: T_prime_b <= 0, so frozen cells would never thaw")
+# threshold + hysteresis must stay <= 0 or frozen cells never thaw (`validate` checks). Thawing needs b_min > 0.
+# `nothing` (FROZEN_BED_THRESHOLD=none) keeps Shakti's mask the one `_shakti_mask` gives. K24/HAB have no frozen
+# bed and ignore it; Aguamenti uses it as its cold mask.
 
 # ── Consistency checks ───────────────────────────────────────────────────────
 
 """Yelmo's physical constants: `yelmo.c` (Julia) or the &phys group Fortran reads (Mirror)."""
-_yelmo_phys(yelmo) = BACKEND == "mirror" ? yelmo.p.phys : yelmo.c
+_yelmo_phys(yelmo) = is_mirror(yelmo) ? yelmo.p.phys : yelmo.c
 
 """Error unless the model's constants are the ones this driver converts with."""
 function _check_yelmo_constants(yelmo)
@@ -106,10 +82,10 @@ function _check_yelmo_constants(yelmo)
 end
 
 """Mirror: error unless Yelmo takes its N from Shakti, and warn loudly unless it also reads Shakti's
-C_frz/Q_wat back (see file header) -- YELMO_THERM=temp or K24_CAP=till turn that half off on
+C_frz/Q_wat back (see file header) -- e.g. the Greenland driver's YELMO_THERM=temp or K24_CAP=till turn that half off on
 purpose, leaving the coupling one-way in heat."""
 function _check_mirror_coupling(yelmo)
-    BACKEND == "mirror" || return nothing
+    is_mirror(yelmo) || return nothing
     p = yelmo.p
     p.yhyd.bkt_N_closure == -1 || error("Shakti coupling (Mirror) needs yhyd.bkt_N_closure = -1 (N set " *
         "externally), the namelist has $(p.yhyd.bkt_N_closure): Yelmo would overwrite Shakti's N.")
@@ -181,10 +157,11 @@ _shakti_ub_y(yelmo) = _peryr2pers.(interior(yelmo.dyn.uy_b, :, :, 1))
 _shakti_ieb(yelmo)  = _peryr2pers.(_melt_int(yelmo) .* (RHO_I / RHO_W))                     # [m/s water]
 
 """Build a FastHydrology TimeSimulation wrapping a Shakti simulation, seeded from `yelmo`'s current
-fields. `dt_yr` is Shakti's own step (DT_SHAKTI_YR); Yelmo advances every DT_YELMO_YR (see `_step!`).
+fields. `dt_yr` is Shakti's own step (`dt_shakti_yr()`); Yelmo advances every `settings().dt_yelmo_yr` (see `_step!`).
 No moulins: the water source is Shakti's own melt (G + Q_b + Q_diss + Q_sens - q_T) plus Yelmo's
 englacial drainage (ieb_external)."""
-function build_hydrology_sim_Shakti(yelmo, dt_yr)
+function build_hydrology_sim_Shakti(yelmo, dt_yr = dt_shakti_yr())
+    st = settings()
     ph = _check_yelmo_constants(yelmo)
     _check_mirror_coupling(yelmo)
 
@@ -207,18 +184,15 @@ function build_hydrology_sim_Shakti(yelmo, dt_yr)
     # filled-cavity sheets; Greenland 16 km once reached b ~ 1e35 m at an edge cell); the clamp is
     # consistent in the head rows. SHAKTI_N_MIN must stay -Inf under GlaDS-2 (Shakti refuses a
     # floor under a free surface).
-    outflow_only = get(ENV, "SHAKTI_OUTFLOW_ONLY", "true") == "true"
     p = Shakti.ModelParameters(; rho_i = ph.rho_ice, rho_w = ph.rho_w, rho_sw = ph.rho_sw, g = ph.g, L = ph.L_ice,
-                               b_max = parse(Float64, get(ENV, "SHAKTI_B_MAX", "1.0")),
-                               b_min = parse(Float64, get(ENV, "SHAKTI_B_MIN", "1e-6")),
-                               N_min = parse(Float64, get(ENV, "SHAKTI_N_MIN", "-Inf")),
-                               mdot_includes_potential = get(ENV, "SHAKTI_MDOT_POTENTIAL", "true") == "true",
-                               outflow_only_land = outflow_only, outflow_only_ocean = outflow_only,
-                               T_freeze = FROZEN_BED_THRESHOLD === nothing ? -1.0 : FROZEN_BED_THRESHOLD,
-                               T_hysteresis = FROZEN_BED_HYSTERESIS, freeze_closed_patches = true,
-                               (isfinite(SHAKTI_HELD_SLOPE_CAP) ? (; held_slope_cap = SHAKTI_HELD_SLOPE_CAP) : (;))..., # needs Shakti >= 108a353
-                               _shakti_qb_kw()...)
-    FROZEN_BED_THRESHOLD !== nothing && p.b_min <= 0 &&
+                               b_max = st.b_max, b_min = st.b_min, N_min = st.N_min,
+                               mdot_includes_potential = st.mdot_potential,
+                               outflow_only_land = st.outflow_only, outflow_only_ocean = st.outflow_only,
+                               T_freeze = st.frozen_bed_threshold === nothing ? -1.0 : st.frozen_bed_threshold,
+                               T_hysteresis = st.frozen_bed_hysteresis, freeze_closed_patches = true,
+                               (isfinite(st.held_slope_cap) ? (; held_slope_cap = st.held_slope_cap) : (;))..., # needs Shakti >= 108a353
+                               _shakti_qb_kw(st)...)
+    st.frozen_bed_threshold !== nothing && p.b_min <= 0 &&
         @warn "FROZEN_BED_THRESHOLD is set but Shakti's b_min = $(p.b_min) (<= 0): thawed cells are reseeded at b = 0 and can diverge. Set SHAKTI_B_MIN > 0."
     mi = Shakti.ConstantMeltInput()
     sl = Shakti.PrescribedSlidingLaw()   # tau_b comes from Yelmo's own dynamics solve
@@ -234,12 +208,11 @@ function build_hydrology_sim_Shakti(yelmo, dt_yr)
     Shakti.set_ieb_external!(state, _shakti_ieb(yelmo))
     _shakti_zbH[] = copyto!(similar(state.zs), Array(_shakti_zbH[]))   # on Shakti's device and float type
 
-    # SHAKTI_PICARD_ITERS: Picard iteration cap (default 500)
-    ps = Shakti.PicardSolver(parse(Int, get(ENV, "SHAKTI_PICARD_ITERS", "500")), 1e-6, _shakti_linear_solver(grid), grid)
+    ps = Shakti.PicardSolver(st.picard_iters, 1e-6, _shakti_linear_solver(grid, st.shakti_solver), grid)
     # tsteps (1) only matters for Shakti.run!'s own loop; the coupling drives Shakti with FastHydrology.step!.
     shakti_sim = Shakti.Simulation(grid, state, 1, dt_yr * SEC_YEAR, p, mi, sl;
-                                   ps = ps, sheet = _shakti_sheet(), gap_scheme = _shakti_gap_scheme())
-    @info "Shakti coupling" sheet = SHAKTI_SHEET qb = SHAKTI_QB solver = SHAKTI_SOLVER dt_hours = dt_yr * SEC_YEAR / 3600 b_max = p.b_max b_min = p.b_min
+                                   ps = ps, sheet = _shakti_sheet(st), gap_scheme = _shakti_gap_scheme(st))
+    @info "Shakti coupling" sheet = st.shakti_sheet qb = st.shakti_qb solver = st.shakti_solver dt_hours = dt_yr * SEC_YEAR / 3600 b_max = p.b_max b_min = p.b_min
 
     return TimeSimulation(ShaktiHydroModel(shakti_sim))
 end
@@ -277,14 +250,13 @@ function update_frozen_bed!(shakti_sim, yelmo)
     return Shakti.update_frozen_mask!(shakti_sim.state, shakti_sim.p, T_prime_b)
 end
 
-# SHAKTI_HELD_SLOPE_CAP (default 1): Shakti's held_slope_cap (Shakti >= 108a353). A filled cell whose gap the clamp
+# held_slope_cap (SHAKTI_HELD_SLOPE_CAP, default 1): Shakti's held_slope_cap (Shakti >= 108a353). A filled cell whose gap the clamp
 # holds at b_min takes the unclamped gap update's Newton slope in its head row; where the bed does not melt that cell
 # must drain to go unfilled, and the slope (~1e7 times its neighbour coupling) let each Picard iteration move its head
 # only mm: AIS-16 (YelmoMirror, 1-day steps), day 43, no convergence in 50 000 iterations. Capped at 1x the row's
 # coupling (faces + ImplicitUpwind Newton terms) it converged in 11, and all 365 days of the AIS-16 year converge
 # (2026-12-18). It replaced FREEZE_DRY_DEFICIT, which froze such cells before the solve (~4.5% of the grounded area;
 # removed, see git history). Inf turns it off.
-const SHAKTI_HELD_SLOPE_CAP = parse(Float64, get(ENV, "SHAKTI_HELD_SLOPE_CAP", "1.0"))
 
 # Enclosed GROUNDED patches (no LAND/OCEAN cell next to any of their cells: all faces closed, nothing
 # fixes the head, the head system is singular; AIS-16 at FROZEN_BED_THRESHOLD = -0.1 had 18 patches,
@@ -328,7 +300,7 @@ end
 
 const _shakti_read_at = Ref(NaN)   # Yelmo time Shakti last read its fields at
 
-"""Shakti: step Shakti every call (dt = its own step), and Yelmo only once `t` is DT_YELMO_YR past
+"""Shakti: step Shakti every call (dt = its own step), and Yelmo only once `t` is `settings().dt_yelmo_yr` past
 Yelmo's time. Shakti re-reads Yelmo's fields (and mask) only after Yelmo has moved, and pushes N,
 C_frz, Q_diss, Q_sens right before each Yelmo step, with C_frz spread over that Yelmo step."""
 function _step!(model::ShaktiHydroModel, coupling, yelmo, t, dt)
@@ -341,7 +313,7 @@ function _step!(model::ShaktiHydroModel, coupling, yelmo, t, dt)
     _sync_zs!(ss)   # Shakti's H stays Yelmo's H_ice as its gap evolves between Yelmo steps
     FastHydrology.step!(coupling.sim)
     dt_y = t - yelmo.time
-    if dt_y >= DT_YELMO_YR - 1e-3dt
+    if dt_y >= settings().dt_yelmo_yr - 1e-3dt
         FastHydrology_to_Yelmo_Shakti!(yelmo, ss; dt_host = max(ss.dt[], dt_y * SEC_YEAR))
         Yelmo.step!(yelmo, dt_y)
     end

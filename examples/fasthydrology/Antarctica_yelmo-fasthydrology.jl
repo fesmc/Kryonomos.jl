@@ -29,6 +29,10 @@ using Statistics
 using NCDatasets
 using FastHydrology
 using Shakti
+using Kryonomos                                  # the coupling: src/ of this repository
+using Kryonomos: dt_shakti_yr, time_end_shakti_yr, _G, _q_T, _melt_int, _A_visc, _push_exchange!,
+                 _compute_interior, _grounded, _fh_mask, _override_field, _nml_set
+import Kryonomos: couple_step!, install_ub_hook!   # the drivers add the K24 methods
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -55,23 +59,11 @@ const YELMO_TOPO_FILE    = joinpath(DATA_DIR, "$(ANT_GRID)_TOPO-BedMachine.nc")
 
 # Yelmo works in year-based units (velocities in m/yr, ATT in Pa^-3 yr^-1) while FastHydrology
 # (and Shakti) work in SI/second-based units, so every field crossing the coupling is converted:
-# K24/HAB with FastHydrology's perYear2perSecond (365.25 d year), Shakti with Yelmo's own sec_year
-# (365.2422 d, SEC_YEAR in coupling/shakti.jl, the year Fortran converts C_frz back with). RHO_I and L_ICE are Yelmo's (&phys rho_ice, L_ice) and are passed to K24 and
-# Shakti too, so all three convert between ice, water and heat the same way.
-const RHO_I = 910.0
-const RHO_W = 1000.0
-const L_ICE = 333500.0
+# K24/HAB/Aguamenti with FastHydrology's perYear2perSecond (365.25 d year), Shakti with Yelmo's own
+# sec_year (Kryonomos.SEC_YEAR, 365.2422 d, the year Fortran converts C_frz back with). RHO_I, RHO_W and
+# L_ICE (exported by Kryonomos) are Yelmo's &phys constants, so all models convert between ice, water and
+# heat the same way. The basal source terms (_G, _q_T, _melt_int) and _push_exchange! come from Kryonomos.
 
-# ── Basal source terms and the hydrology -> thermodynamics exchange ──────────
-# K24 and Shakti build their water source from the terms of the basal melt rate: geothermal heat G,
-# heat conducted into the ice q_T (Yelmo's Q_ice_b) and the frictional / dissipation heat they
-# compute themselves, plus water reaching the bed from above, i_eb (Yelmo's melt_int, the englacial
-# water drained to the bed). In return they hand Yelmo's capacity basal boundary condition the
-# freeze-on capacity C_frz and the water-side heat Q_diss (+ Q_sens), pushed into hyd%now with
-# ytherm.cap_source = "hyd" (Mirror backend only; the Julia backend has no capacity rule yet).
-
-"""Heat conducted from the bed into the ice [W/m^2] (Yelmo's Q_ice_b, mW/m^2)."""
-_q_T(yelmo) = interior(yelmo.thrm.Q_ice_b, :, :, 1) .* 1e-3
 # Under-relaxation of the q_T K24 receives (K24_RELAX_QT = omega in (0, 1]; 1: off). q_T is lagged one
 # coupling step and, under the capacity basal BC, carries the latent heat of the freeze-on Yelmo did with
 # K24's previous water: K24 reads it as basal cooling and freezes its water away, Yelmo then has none to
@@ -157,23 +149,14 @@ function _q_T_k24_raw(yelmo)
     return ifelse.(cold, _G(yelmo) .+ K24_ABSORB_QT, qT)
 end
 
-"""Push the hydrology's capacity and water-side heat into Yelmo (SI units); Mirror backend only."""
-_push_exchange!(yelmo; kwargs...) = BACKEND == "mirror" ? Yelmo.yelmo_set_hydrology_exchange!(yelmo; kwargs...) : nothing
-
 # Yelmo step and run length of the steady-state branches (none, K24, HAB, Aguamenti): their hydrology has no
 # time step of its own and is re-solved from the Yelmo state at every coupling step. The Shakti branch is
-# prognostic and has its own steps: DT_SHAKTI_HOURS, DT_YELMO_YR and TIME_END_SHAKTI_DAYS (coupling/shakti.jl).
+# prognostic and has its own steps: DT_SHAKTI_HOURS, DT_YELMO_YR and TIME_END_SHAKTI_DAYS (Kryonomos.Settings).
 const DT_YR       = parse(Float64, get(ENV, "DT_YR", "2.0"))
 const TIME_END_YR = parse(Float64, get(ENV, "TIME_END_YR", "4.0"))
 
-# Shakti coupling (Shakti >= 1.0): its configuration (SHAKTI_SHEET, SHAKTI_SOLVER, DT_SHAKTI_HOURS,
-# DT_YELMO_YR, FROZEN_BED_THRESHOLD, ...) and the Yelmo <-> Shakti exchange, shared with the other
-# ice-sheet driver.
-# The coupling, one file per model (coupling/): framework (types, time loop), Yelmo side, and each
-# hydrology model. K24 stays below: its Greenland and Antarctica versions differ (the K24 spin-up knobs).
-for f in ("framework.jl", "yelmo.jl", "shakti.jl", "hab.jl", "aguamenti.jl")
-    include(joinpath(@__DIR__, "coupling", f))
-end
+# The coupling framework and the HAB, Shakti and Aguamenti couplings are the Kryonomos package (src/). K24
+# stays below: its Greenland and Antarctica versions differ (the K24 spin-up knobs).
 
 # ── Backend selection ────────────────────────────────────────────────────────
 # "mirror" (default) — YelmoMirror, the Fortran-backed backend (ccall into libyelmo_c_api.so),
@@ -227,12 +210,6 @@ end
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-"""Compute a lazy `BinaryOperation` and return the interior 2-D slice."""
-function _compute_interior(op)
-    result = Field(op)
-    compute!(result)
-    return interior(result, :, :, 1)
-end
 
 # ── Yelmo setup ───────────────────────────────────────────────────────────────
 
@@ -331,6 +308,9 @@ function build_yelmo_mirror(; external_neff::Bool, alias = "fasthydro_mirror_ant
     return p, y
 end
 
+"""Fresh, initialised Yelmo model on the backend FASTHYDRO_BACKEND picks (see `Kryonomos.init_yelmo`)."""
+setup_yelmo(; external_neff::Bool) = init_yelmo(BACKEND == "mirror" ? build_yelmo_mirror : build_yelmo; external_neff)
+
 # ── K24 (Kazmierczak et al. 2024): build + coupling functions ─────────────────
 
 # K24's frictional heat comes from a sliding law. "field" (default, K24 sliding law 4) is
@@ -344,11 +324,8 @@ K24_SLIDING in ("field", "none") || error("K24_SLIDING must be 'field' or 'none'
 # (default) Yelmo's DIVA iteration re-evaluates N from each iteration's u_b through
 # `yelmo.hooks.neff_from_ub` (FastHydrology.N_from_ub!, routing held from the step's full K24 update),
 # so N and u_b converge together. 0 restores the once-per-step N. Julia backend only.
-# Rate factor K24 sees: the basal layer (Fortran Yelmo's choice, mat%now%ATT(:,:,1)) with K24_A_BASAL=1 (default),
-# or the depth average (earlier behaviour) with 0. N_inf scales with A_glen^(-1/n), and the basal layer of a
-# warm base is far softer than the depth mean.
-const K24_A_BASAL = get(ENV, "K24_A_BASAL", "1") != "0"
-_A_visc(yelmo) = perYear2perSecond.(K24_A_BASAL ? interior(yelmo.mat.ATT)[:, :, 1] : mean(interior(yelmo.mat.ATT), dims=3)[:, :, 1])
+# Rate factor K24 sees: Kryonomos._A_visc, the basal layer with K24_A_BASAL=1 (default) or the depth average
+# with 0 (Kryonomos.Settings basal_rate_factor).
 const K24_UB_HOOK = get(ENV, "K24_UB_HOOK", "1") != "0"
 # Bed type kappa (0: hard, 1: soft). K24_KAPPA=hard (default) is 0 everywhere; mixed_smooth is K24's own
 # Antarctic rule (Kazmierczak et al. 2024, Sect. 4.1, "heterogeneous mixed"): soft below -1500 m bed
@@ -395,7 +372,6 @@ const K24_KAMB86 = parse(Float64, get(ENV, "K24_KAMB86", "0.0"))   # Kamb & Eche
 const K24_FROZEN_BED  = (v = get(ENV, "K24_FROZEN_BED", "none"); v == "none" ? nothing : parse(Float64, v))
 const K24_FROZEN_HYST = parse(Float64, get(ENV, "K24_FROZEN_HYST", "0.5"))
 const K24_FROZEN      = Ref{Union{Nothing, BitMatrix}}(nothing)
-_grounded(yelmo) = _compute_interior(yelmo.tpo.f_ice * yelmo.tpo.f_grnd) .> 0
 function _update_frozen!(yelmo)
     K24_FROZEN_BED === nothing && return nothing
     T = Array(interior(yelmo.thrm.T_prime_b, :, :, 1))
@@ -406,18 +382,6 @@ function _update_frozen!(yelmo)
         f .= ifelse.(T .< K24_FROZEN_BED, true, ifelse.(T .>= K24_FROZEN_BED + K24_FROZEN_HYST, false, f))
     end
     return K24_FROZEN[]
-end
-"""FastHydrology (>= 3) mask codes from Yelmo's own labels, as `load_yelmox` does: grounded ice GROUNDED, every
-other cell an outlet (ice-free land LAND, floating ice and open water OCEAN). `closed` marks grounded ice that
-is not solved (OTHER_BASIN: closed, no water crosses)."""
-function _fh_mask(yelmo, closed = nothing)
-    g = _grounded(yelmo)
-    h = Array(interior(yelmo.tpo.H_ice, :, :, 1))
-    b = Array(interior(yelmo.bnd.z_bed, :, :, 1))
-    return map(CartesianIndices(g)) do I
-        g[I] ? ((closed !== nothing && closed[I]) ? FastHydrology.OTHER_BASIN : FastHydrology.GROUNDED) :
-               (h[I] <= 0 && b[I] >= 0) ? FastHydrology.LAND : FastHydrology.OCEAN
-    end
 end
 # frozen-bed cells stay out of the solve, as before: grounded ice that is not solved is OTHER_BASIN
 _k24_mask(yelmo) = _fh_mask(yelmo, K24_FROZEN[])
@@ -477,7 +441,7 @@ function build_hydrology_sim_K24(yelmo)
     h       = interior(yelmo.tpo.H_ice,  :, :, 1)   # ice thickness
     b       = interior(yelmo.bnd.z_bed,  :, :, 1)   # bedrock elevation
     abs_v_b = perYear2perSecond.(interior(yelmo.dyn.uxy_b, :, :, 1))              # basal speed
-    A_visc  = _A_visc(yelmo)   # basal (or depth-averaged) rate factor, see K24_A_BASAL
+    A_visc  = _A_visc(yelmo)   # basal (or depth-averaged) rate factor, see Kryonomos._A_visc
     # Water source from terms [W/m^2] and water from above [kg/m^2/s] (see _q_T/_melt_int).
     G       = _G(yelmo)
     q_T     = _q_T_k24(yelmo)
@@ -529,7 +493,6 @@ Julia (`yelmo_set_neff_callback!`)."""
 const NEFF_CALLS = Ref(0)   # calls of the N hook (diagnostic)
 const NEFF_TIME  = Ref(0.0) # wall time spent in the N hook [s] (diagnostic)
 const NEFF_IN = Ref{Any}(nothing)   # N the first call of a step received (diagnostic)
-install_ub_hook!(coupling, yelmo) = nothing
 function install_ub_hook!(coupling::CoupledHydrology{<:SteadyStateSimulation{<:KazmierczakHydroModel}}, yelmo)
     K24_UB_HOOK || return nothing
     sim = coupling.sim
@@ -585,7 +548,7 @@ end
 
 """Advance the hydrology model by one Yelmo timestep and push results back, dispatched on
 whichever FastHydrology model is active in `sim`. `frozen_bed_threshold` (see
-[`FROZEN_BED_THRESHOLD`](@ref)) is accepted by every method for a uniform call site in `step!`
+`Kryonomos.settings().frozen_bed_threshold`) is accepted by every method for a uniform call site in `step!`
 below, but only the Shakti method does anything with it -- K24/HAB have no FROZEN_BED concept."""
 # Feedback-isolation diagnostics (K24_HOLD = comma list; default empty). After the first full K24 update of a run,
 # hold one pathway of the K24 -> N dependence at that update's values, everything else live:
@@ -687,8 +650,8 @@ function main()
         yelmo -> NoCoupling(),
         yelmo -> CoupledHydrology(build_hydrology_sim_K24(yelmo)),
         yelmo -> CoupledHydrology(build_hydrology_sim_HAB(yelmo)),
-        yelmo -> CoupledHydrology(build_hydrology_sim_Shakti(yelmo, DT_SHAKTI_YR); frozen_bed_threshold = FROZEN_BED_THRESHOLD),
-        yelmo -> CoupledHydrology(build_hydrology_sim_Aguamenti(yelmo)),
+        yelmo -> CoupledHydrology(build_hydrology_sim_Shakti(yelmo, dt_shakti_yr()); frozen_bed_threshold = settings().frozen_bed_threshold),
+        yelmo -> CoupledHydrology(build_hydrology_sim_Aguamenti(yelmo; kappa = _kappa(yelmo))),
     ]
 
     branch_indices = _branch_indices(length(make_coupling_list))   # FASTHYDRO_BRANCH, see BRANCH_SEL
@@ -703,12 +666,12 @@ function main()
         install_ub_hook!(coupling, yelmo)
 
         # Run the total time simulation. Shakti runs at its own much shorter/finer
-        # dt/time_end (see DT_SHAKTI_YR/TIME_END_SHAKTI_YR above) -- everything else keeps
+        # dt/time_end (Kryonomos.Settings: DT_SHAKTI_HOURS, TIME_END_SHAKTI_DAYS) -- everything else keeps
         # the shared DT_YR/TIME_END_YR.
-        dt_this       = idx == 4 ? DT_SHAKTI_YR       : DT_YR
-        time_end_this = idx == 4 ? TIME_END_SHAKTI_YR : TIME_END_YR
+        dt_this       = idx == 4 ? dt_shakti_yr()       : DT_YR
+        time_end_this = idx == 4 ? time_end_shakti_yr() : TIME_END_YR
         slug = lowercase(replace(plot_title_list[idx], " " => "_")) * (BACKEND == "mirror" ? "_mirror" : "")
-        @time run!(coupling, yelmo; dt=dt_this, time_end=time_end_this, output=open_output(yelmo, slug))
+        @time Kryonomos.run!(coupling, yelmo; dt=dt_this, time_end=time_end_this, output=open_output(yelmo, slug))
 
         # Plots go next to the run's namelist and output (runs/<job id>/), not to a display.
         if coupling isa CoupledHydrology

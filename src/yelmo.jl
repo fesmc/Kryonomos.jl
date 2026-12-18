@@ -1,15 +1,62 @@
 # ── Yelmo side of the coupling: model setup and the fields every hydrology model reads ──
 #
 # The Yelmo backend for coupled runs is YelmoMirror (Fortran Yelmo through the C API): the pure-Julia
-# YelmoModel (FASTHYDRO_BACKEND=yelmo) is kept for comparison only, it is much slower on the coupled
-# setups. Domain-specific construction (build_yelmo_mirror, the namelists, forcing) stays in the drivers.
+# YelmoModel is kept for comparison only, it is much slower on the coupled setups. Domain-specific
+# construction (the namelists, data, forcing) stays in the drivers, which hand it to `init_yelmo`.
+
+"""`true` for YelmoMirror (Fortran Yelmo), `false` for the pure-Julia YelmoModel."""
+is_mirror(yelmo) = yelmo isa Yelmo.YelmoMirror
+
+"""Compute a lazy `BinaryOperation` and return the interior 2-D slice."""
+function _compute_interior(op)
+    result = Field(op)
+    compute!(result)
+    return interior(result, :, :, 1)
+end
+
+"""Grounded ice: f_ice * f_grnd > 0."""
+_grounded(yelmo) = _compute_interior(yelmo.tpo.f_ice * yelmo.tpo.f_grnd) .> 0
+
+"""FastHydrology (>= 3) mask codes from Yelmo's own labels, as `load_yelmox` does: grounded ice GROUNDED, every
+other cell an outlet (ice-free land LAND, floating ice and open water OCEAN). `closed` marks grounded ice that
+is not solved (OTHER_BASIN: closed, no water crosses)."""
+function _fh_mask(yelmo, closed = nothing)
+    g = _grounded(yelmo)
+    h = Array(interior(yelmo.tpo.H_ice, :, :, 1))
+    b = Array(interior(yelmo.bnd.z_bed, :, :, 1))
+    return map(CartesianIndices(g)) do I
+        g[I] ? ((closed !== nothing && closed[I]) ? FastHydrology.OTHER_BASIN : FastHydrology.GROUNDED) :
+               (h[I] <= 0 && b[I] >= 0) ? FastHydrology.LAND : FastHydrology.OCEAN
+    end
+end
+
+# ── Basal source terms and the hydrology -> thermodynamics exchange ──────────
+# The hydrology models build their water source from the terms of the basal melt rate: geothermal heat G,
+# heat conducted into the ice q_T (Yelmo's Q_ice_b) and the frictional / dissipation heat they compute
+# themselves, plus water reaching the bed from above, i_eb (Yelmo's melt_int, the englacial water drained
+# to the bed). In return they hand Yelmo's capacity basal boundary condition the freeze-on capacity C_frz
+# and the water-side heat Q_diss (+ Q_sens), pushed into hyd%now with ytherm.cap_source = "hyd" (Mirror
+# backend only; the Julia backend has no capacity rule yet).
+
+"""Heat conducted from the bed into the ice [W/m^2] (Yelmo's Q_ice_b, mW/m^2)."""
+_q_T(yelmo) = interior(yelmo.thrm.Q_ice_b, :, :, 1) .* 1e-3
+
+"""Push the hydrology's capacity and water-side heat into Yelmo (SI units); Mirror backend only, and only
+while `settings().push_exchange`."""
+_push_exchange!(yelmo; kwargs...) = is_mirror(yelmo) && settings().push_exchange ?
+    Yelmo.yelmo_set_hydrology_exchange!(yelmo; kwargs...) : nothing
+
+"""Rate factor the hydrology sees [Pa^-3 s^-1]: the basal layer (Fortran Yelmo's choice, mat%now%ATT(:,:,1))
+with `settings().basal_rate_factor` (default), or the depth average. N_inf scales with A^(-1/n), and the basal
+layer of a warm base is far softer than the depth mean."""
+_A_visc(yelmo) = perYear2perSecond.(settings().basal_rate_factor ? interior(yelmo.mat.ATT)[:, :, 1] :
+                                    mean(interior(yelmo.mat.ATT), dims=3)[:, :, 1])
 
 # Heat from below [W/m^2] for the hydrology's melt balance: the flux at the top of Yelmo's bedrock
 # column (Q_rock), which is what Yelmo's own basal balance uses -- not Q_geo at depth, which differs
 # while the bedrock is still warming. With Q_geo, L*mdot = G + Q_b + Q_wat - q_T is off from Yelmo's
-# balance by Q_geo - Q_rock. SHAKTI_G_SOURCE=geo restores the old behaviour.
-const G_SOURCE = get(ENV, "SHAKTI_G_SOURCE", "rock")
-_G(yelmo) = interior(G_SOURCE == "geo" ? yelmo.bnd.Q_geo : yelmo.thrm.Q_rock, :, :, 1) .* 1e-3
+# balance by Q_geo - Q_rock. SHAKTI_G_SOURCE=geo (settings().g_source) restores the old behaviour.
+_G(yelmo) = interior(settings().g_source == "geo" ? yelmo.bnd.Q_geo : yelmo.thrm.Q_rock, :, :, 1) .* 1e-3
 
 """Englacial water drained to the bed [m/yr ice equivalent] (Yelmo's melt_int; zero where the
 backend does not provide it)."""
@@ -37,24 +84,26 @@ function _nml_set(txt::AbstractString, group::AbstractString, key::AbstractStrin
     return txt[1:prevind(txt, m.offset)] * "&$(group)\n" * join(lines, "\n") * "\n/" * txt[m.offset + ncodeunits(m.match):end]
 end
 
-"""Build a fresh, initialized Yelmo model (same recipe every time, so runs start from the same t=0
-state). `external_neff` must match whatever the coupling built from the returned model will do:
-`true` for a branch that pushes hydrology-derived N_eff every step (K24/HAB/Shakti/Aguamenti), `false` for
-"No coupling" (see `build_yelmo_parameters`/`mirror_nml_ismip7`).
+"""
+    init_yelmo(build; external_neff) -> yelmo
 
-Dispatches on the global `BACKEND` ("yelmo" or "mirror"). The N_eff bootstrap seed below applies
+Build a Yelmo model with the driver's `build(; external_neff)`, which returns `(p, yelmo)`, and initialise it
+(same recipe every time, so runs start from the same t=0 state). `external_neff` must match whatever the
+coupling built from the returned model will do: `true` for a branch that pushes hydrology-derived N_eff every
+step (K24/HAB/Shakti/Aguamenti), `false` for "No coupling" (see the drivers' `mirror_nml_ismip7`).
+
+Works for YelmoMirror and the pure-Julia YelmoModel. The N_eff bootstrap seed below applies
 identically to both: `init_state!` (called at the end, for either backend) runs an internal
 predictor/corrector spin-up -- including one velocity solve -- before the main time loop has
 ever called `couple_step!` to push a real hydrology-derived N_eff. For "mirror", `init_state!`
 also does `yelmo_sync!` first thing, pushing whatever's currently in `yelmo.dyn.N_eff` (Julia
 buffer) into Fortran before that spin-up runs -- so seeding it here works the same way for both
 backends, just via a different underlying push mechanism."""
-function setup_yelmo(; external_neff::Bool)
-    if BACKEND == "mirror"
-        p, yelmo = build_yelmo_mirror(; external_neff)
+function init_yelmo(build; external_neff::Bool)
+    p, yelmo = build(; external_neff)
+    if is_mirror(yelmo)
         rho_ice, g = p.phys.rho_ice, p.phys.g
     else
-        p, yelmo = build_yelmo(; external_neff)
         yelmo.bnd.H_sed .= 100.0
         rho_ice, g = yelmo.c.rho_ice, yelmo.c.g
     end
@@ -71,7 +120,7 @@ function setup_yelmo(; external_neff::Bool)
         interior(yelmo.dyn.N_eff, :, :, 1) .= rho_ice * g .* H_ice
     end
 
-    init_state!(yelmo, 0.0; thrm_method="robin-cold")
+    Yelmo.init_state!(yelmo, 0.0; thrm_method="robin-cold")
     return yelmo
 end
 

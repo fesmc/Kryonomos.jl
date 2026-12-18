@@ -16,7 +16,7 @@ function build_hydrology_sim_HAB(yelmo)
 
     grid  = ArrayHydroGrid(Nx, Ny, xlims, ylims; T = T)
     model = HABHydroModel(grid)
-    state = HydroState(grid, HydroMask(mask), h, b)
+    state = HydroState(grid, HydroMask(mask), h, b; z_sl = _z_sl(yelmo))   # Yelmo's sea level, per cell
     return SteadyStateSimulation(model, grid, state)
 end
 
@@ -25,6 +25,7 @@ function Yelmo_to_FastHydrology_HAB!(sim, yelmo)
     sim.state.mask .= _fh_mask(yelmo)
     sim.state.h    .= interior(yelmo.tpo.H_ice, :, :, 1)
     sim.state.b    .= interior(yelmo.bnd.z_bed, :, :, 1)
+    sim.state.z_sl .= interior(yelmo.bnd.z_sl, :, :, 1)
 end
 
 """Copy FastHydrology outputs → Yelmo boundary fields (HAB has no time-evolving water layer, only N)."""

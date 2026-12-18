@@ -99,10 +99,6 @@ end
 
 # ── Mask, construction, exchange ─────────────────────────────────────────────
 
-"""Yelmo's sea level [m], the datum of z_bed: the sea surface above Shakti's OCEAN cells (their water pressure
-and fixed head). Yelmo's varies in space (regional sea level of the restart)."""
-_z_sl(yelmo) = Array{Float64}(interior(yelmo.bnd.z_sl, :, :, 1))
-
 """Shakti's mask from Yelmo's current state. GROUNDED where Yelmo solves a grounded basal column:
 fully ice-covered (f_ice == 1), mostly grounded (f_grnd >= 0.5) and with a dynamic column H_ice_dyn
 (which carries partly covered front and grounding-line cells as full columns) thicker than

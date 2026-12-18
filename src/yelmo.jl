@@ -17,16 +17,21 @@ end
 """Grounded ice: f_ice * f_grnd > 0."""
 _grounded(yelmo) = _compute_interior(yelmo.tpo.f_ice * yelmo.tpo.f_grnd) .> 0
 
+"""Yelmo's sea level [m], the datum of z_bed: the sea surface at the ocean outlets of every hydrology model (their
+water pressure) and the flotation reference. Yelmo's varies in space (regional sea level of the restart)."""
+_z_sl(yelmo) = Array{Float64}(interior(yelmo.bnd.z_sl, :, :, 1))
+
 """FastHydrology (>= 3) mask codes from Yelmo's own labels, as `load_yelmox` does: grounded ice GROUNDED, every
-other cell an outlet (ice-free land LAND, floating ice and open water OCEAN). `closed` marks grounded ice that
-is not solved (OTHER_BASIN: closed, no water crosses)."""
+other cell an outlet (ice-free land, the bed at or above Yelmo's sea level, LAND; floating ice and open water
+OCEAN). `closed` marks grounded ice that is not solved (OTHER_BASIN: closed, no water crosses)."""
 function _fh_mask(yelmo, closed = nothing)
     g = _grounded(yelmo)
     h = Array(interior(yelmo.tpo.H_ice, :, :, 1))
     b = Array(interior(yelmo.bnd.z_bed, :, :, 1))
+    z_sl = _z_sl(yelmo)
     return map(CartesianIndices(g)) do I
         g[I] ? ((closed !== nothing && closed[I]) ? FastHydrology.OTHER_BASIN : FastHydrology.GROUNDED) :
-               (h[I] <= 0 && b[I] >= 0) ? FastHydrology.LAND : FastHydrology.OCEAN
+               (h[I] <= 0 && b[I] >= z_sl[I]) ? FastHydrology.LAND : FastHydrology.OCEAN
     end
 end
 

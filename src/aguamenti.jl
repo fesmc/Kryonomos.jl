@@ -56,7 +56,7 @@ function build_hydrology_sim_Aguamenti(yelmo; kappa::AbstractMatrix)
     model = AguamentiHydroModel(grid, kappa, abs_v_b, A_visc, G, q_T;
                                 i_eb = i_eb, cold = _aguamenti_cold(yelmo), rho_i = RHO_I, L_w = L_ICE,
                                 sliding_law = sliding_law)
-    state = HydroState(grid, HydroMask(mask), h, b)
+    state = HydroState(grid, HydroMask(mask), h, b; z_sl = _z_sl(yelmo))   # Yelmo's sea level, per cell
     for _ in 1:s.aguamenti_spinup
         FastHydrology.update_steady_state!(model, grid, state)
     end
@@ -68,6 +68,7 @@ function Yelmo_to_FastHydrology_Aguamenti!(sim, yelmo)
     sim.state.mask .= _fh_mask(yelmo)
     sim.state.h    .= interior(yelmo.tpo.H_ice, :, :, 1)
     sim.state.b    .= interior(yelmo.bnd.z_bed, :, :, 1)
+    sim.state.z_sl .= interior(yelmo.bnd.z_sl, :, :, 1)
     FastHydrology.set_aguamenti_inputs!(sim.model;
         abs_v_b = perYear2perSecond.(interior(yelmo.dyn.uxy_b, :, :, 1)), A_visc = _A_visc(yelmo),
         cold = _aguamenti_cold(yelmo), G = _G(yelmo), q_T = _q_T(yelmo),

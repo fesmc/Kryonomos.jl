@@ -155,7 +155,7 @@ function build_hydrology_sim_K24(yelmo)
                                   coupling_length_kamb86 = coupling_length_kamb86, fill_iters = fill_iters,
                                   sliding_law = sliding_law, N_min = settings().k24_n_min,
                                   friction_discretization = _friction_discretization(yelmo))
-    state = HydroState(grid, HydroMask(mask), h, b)
+    state = HydroState(grid, HydroMask(mask), h, b; z_sl = _z_sl(yelmo))   # Yelmo's sea level, per cell
     return SteadyStateSimulation(model, grid, state)
 end
 
@@ -165,6 +165,7 @@ function Yelmo_to_FastHydrology_K24!(sim, yelmo)
     sim.state.mask    .= _k24_mask(yelmo)
     sim.state.h       .= interior(yelmo.tpo.H_ice, :, :, 1)
     sim.state.b       .= interior(yelmo.bnd.z_bed, :, :, 1)
+    sim.state.z_sl    .= interior(yelmo.bnd.z_sl, :, :, 1)
     sim.model.abs_v_b .= perYear2perSecond.(interior(yelmo.dyn.uxy_b, :, :, 1))
     sim.model.A_visc  .= _A_visc(yelmo)
     set_basal_terms!(sim.model; G = _G(yelmo), q_T = _q_T_k24(yelmo),
@@ -264,7 +265,7 @@ function _hold_capture!(sim)
                         ub = Array(m.abs_v_b),
                         fx = m.friction_discretization isa StaggeredFriction ? copy(m.friction_discretization.ux) : nothing,
                         fy = m.friction_discretization isa StaggeredFriction ? copy(m.friction_discretization.uy) : nothing,
-                        h = Array(sim.state.h), b = Array(sim.state.b))
+                        h = Array(sim.state.h), b = Array(sim.state.b), z_sl = Array(sim.state.z_sl))
     @info "K24_HOLD reference captured" settings().k24_hold
 end
 function _hold_apply!(sim)
@@ -303,9 +304,10 @@ function couple_step!(::KazmierczakHydroModel, sim, yelmo, dt; frozen_bed_thresh
     Yelmo_to_FastHydrology_K24!(sim, yelmo)
     _hold_apply!(sim)
     if "geom" in settings().k24_hold && K24_HOLD_REF[] !== nothing
-        sim.state.h .= K24_HOLD_REF[].h; sim.state.b .= K24_HOLD_REF[].b
+        sim.state.h .= K24_HOLD_REF[].h; sim.state.b .= K24_HOLD_REF[].b; sim.state.z_sl .= K24_HOLD_REF[].z_sl
         FastHydrology.run!(sim)   # routing on the held geometry
         sim.state.h .= interior(yelmo.tpo.H_ice, :, :, 1); sim.state.b .= interior(yelmo.bnd.z_bed, :, :, 1)
+        sim.state.z_sl .= interior(yelmo.bnd.z_sl, :, :, 1)
         FastHydrology.update_N!(sim.model, sim.grid, sim.state)   # live overburden
     else
         FastHydrology.run!(sim)

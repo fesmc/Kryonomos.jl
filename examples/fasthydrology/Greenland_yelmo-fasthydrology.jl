@@ -29,9 +29,7 @@ using NCDatasets
 using FastHydrology
 using Shakti
 using Kryonomos                                  # the coupling: src/ of this repository
-using Kryonomos: dt_shakti_yr, time_end_shakti_yr, _G, _q_T, _melt_int, _A_visc, _push_exchange!,
-                 _compute_interior, _grounded, _fh_mask, _override_field, _nml_set
-import Kryonomos: couple_step!, install_ub_hook!   # the drivers add the K24 methods
+using Kryonomos: dt_shakti_yr, time_end_shakti_yr, _kappa, _override_field, _nml_set
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -53,7 +51,7 @@ const YELMO_TOPO_FILE    = joinpath(DATA_DIR, "GRL-16KM_TOPO-M17-v5.nc")
 # K24/HAB/Aguamenti with FastHydrology's perYear2perSecond (365.25 d year), Shakti with Yelmo's own
 # sec_year (Kryonomos.SEC_YEAR, 365.2422 d, the year Fortran converts C_frz back with). RHO_I, RHO_W and
 # L_ICE (exported by Kryonomos) are Yelmo's &phys constants, so all models convert between ice, water and
-# heat the same way. The basal source terms (_G, _q_T, _melt_int) and _push_exchange! come from Kryonomos.
+# heat the same way. The basal source terms and the exchange back to Yelmo are Kryonomos's (src/yelmo.jl).
 
 # K24_CAP (Greenland K24 tests): anything but "hyd" hands Yelmo no capacity from the hydrology.
 get(ENV, "K24_CAP", "hyd") == "hyd" || Kryonomos.settings!(push_exchange = false)
@@ -64,8 +62,8 @@ get(ENV, "K24_CAP", "hyd") == "hyd" || Kryonomos.settings!(push_exchange = false
 const DT_YR       = parse(Float64, get(ENV, "DT_YR", "2.0"))
 const TIME_END_YR = parse(Float64, get(ENV, "TIME_END_YR", "4.0"))
 
-# The coupling framework and the HAB, Shakti and Aguamenti couplings are the Kryonomos package (src/). K24
-# stays below: its Greenland and Antarctica versions differ (the K24 spin-up knobs).
+# The coupling framework and the K24, HAB, Shakti and Aguamenti couplings are the Kryonomos package (src/);
+# their options are Kryonomos.Settings (environment variables, e.g. K24_KAPPA, SHAKTI_SHEET).
 
 # ── Backend selection ────────────────────────────────────────────────────────
 # "mirror" (default) — YelmoMirror, the Fortran-backed backend (ccall into libyelmo_c_api.so),
@@ -220,132 +218,6 @@ end
 
 """Fresh, initialised Yelmo model on the backend FASTHYDRO_BACKEND picks (see `Kryonomos.init_yelmo`)."""
 setup_yelmo(; external_neff::Bool) = init_yelmo(BACKEND == "mirror" ? build_yelmo_mirror : build_yelmo; external_neff)
-
-# ── K24 (Kazmierczak et al. 2024): build + coupling functions ─────────────────
-
-# K24's frictional heat comes from a sliding law. "field" (default, K24 sliding law 4) is
-# PrescribedFieldSlidingLaw with Yelmo's own basal stress tau_b, refreshed every step; "none" is
-# NoFrictionSlidingLaw. With no friction K24's source at cold bases becomes -Q_b/L (q_T already
-# contains the frictional heat), and N and u_b alternate step to step.
-const K24_SLIDING = get(ENV, "K24_SLIDING", "field")
-K24_SLIDING in ("field", "none") || error("K24_SLIDING must be 'field' or 'none', got '$K24_SLIDING'")
-# K24 is steady, so N is a function of u_b. Computed once per Yelmo step from the previous u_b, N and
-# u_b alternate between two states (a 2-step cycle in thousands of cells). With K24_UB_HOOK=1
-# (default) Yelmo's DIVA iteration re-evaluates N from each iteration's u_b through
-# `yelmo.hooks.neff_from_ub` (FastHydrology.N_from_ub!, routing held from the step's full K24 update),
-# so N and u_b converge together. 0 restores the once-per-step N. Julia backend only.
-# Rate factor K24 sees: Kryonomos._A_visc, the basal layer with K24_A_BASAL=1 (default) or the depth average
-# with 0 (Kryonomos.Settings basal_rate_factor).
-# Bed type kappa for Aguamenti (0: hard, 1: soft): hard everywhere, as the K24 branch here (Antarctica has K24_KAPPA).
-_kappa(yelmo) = zeros(yelmo.g.Nx, yelmo.g.Ny)
-const K24_UB_HOOK = get(ENV, "K24_UB_HOOK", "1") != "0"
-
-"""Build a FastHydrology SteadyStateSimulation wrapping KazmierczakHydroModel, from `yelmo`'s current fields."""
-function build_hydrology_sim_K24(yelmo)
-
-    T = Float32
-
-    Nx, Ny = yelmo.g.Nx, yelmo.g.Ny
-    xlims  = (0, T(yelmo.g.Δxᶜᵃᵃ * Nx))
-    ylims  = (0, T(yelmo.g.Δyᵃᶜᵃ * Ny))
-
-    mask    = _fh_mask(yelmo)
-    h       = interior(yelmo.tpo.H_ice,  :, :, 1)   # ice thickness
-    b       = interior(yelmo.bnd.z_bed,  :, :, 1)   # bedrock elevation
-    abs_v_b = perYear2perSecond.(interior(yelmo.dyn.uxy_b, :, :, 1))              # basal speed
-    A_visc  = _A_visc(yelmo)   # basal (or depth-averaged) rate factor, see Kryonomos._A_visc
-    # Water source from terms [W/m^2] and water from above [kg/m^2/s] (see _q_T/_melt_int).
-    G       = _G(yelmo)
-    q_T     = _q_T(yelmo)
-    i_eb    = perYear2perSecond.(_melt_int(yelmo) .* RHO_I)
-    kappa   = zeros(T, Nx, Ny)   # bed hardness (0: hard, 1: soft)
-
-    coupling_length_kamb86 = 0.0   # stress-gradient coupling length [ice thicknesses]; 0 disables the smoothing
-    fill_iters    = 10    # iterations to fill local minima in potential field
-
-    grid  = ArrayHydroGrid(Nx, Ny, xlims, ylims; T = T)
-    sliding_law = K24_SLIDING == "field" ? PrescribedFieldSlidingLaw(grid, T.(interior(yelmo.dyn.taub, :, :, 1))) :
-                                           NoFrictionSlidingLaw()
-    model = KazmierczakHydroModel(grid, kappa, abs_v_b, A_visc, G, q_T; i_eb = i_eb, rho_i = RHO_I, L_w = L_ICE,
-                                  coupling_length_kamb86 = coupling_length_kamb86, fill_iters = fill_iters,
-                                  sliding_law = sliding_law)
-    state = HydroState(grid, HydroMask(mask), h, b)
-    return SteadyStateSimulation(model, grid, state)
-end
-
-"""Copy Yelmo fields → FastHydrology state/model (K24)."""
-function Yelmo_to_FastHydrology_K24!(sim, yelmo)
-    sim.state.mask    .= _fh_mask(yelmo)
-    sim.state.h       .= interior(yelmo.tpo.H_ice, :, :, 1)
-    sim.state.b       .= interior(yelmo.bnd.z_bed, :, :, 1)
-    sim.model.abs_v_b .= perYear2perSecond.(interior(yelmo.dyn.uxy_b, :, :, 1))
-    sim.model.A_visc  .= _A_visc(yelmo)
-    set_basal_terms!(sim.model; G = _G(yelmo), q_T = _q_T(yelmo),
-                     i_eb = perYear2perSecond.(_melt_int(yelmo) .* RHO_I))
-    fill!(sim.model.kappa, 0)
-    K24_SLIDING == "field" && (sim.model.sliding_law.tau_b .= interior(yelmo.dyn.taub, :, :, 1))   # [Pa]
-end
-
-"""Install the DIVA-iteration hook that re-evaluates K24's N from the iteration's basal velocity
-(`yelmo.hooks.neff_from_ub`, see YelmoHooks.jl). N comes from `FastHydrology.N_from_ub!`: the routing
-(q, |grad phi|, phi0) stays as the step's full K24 update (`couple_step!`) left it; the geometry and
-rate factor the velocity solve uses are refreshed in place, as the inputs of that update were.
-Requires `yhyd.bkt_N_closure = -1` (set by `external_neff`). A no-op for models whose N does not respond to
-u_b. Julia backend: `yelmo.hooks.neff_from_ub`; Mirror backend: Fortran Yelmo's DIVA iteration calls back into
-Julia (`yelmo_set_neff_callback!`)."""
-const NEFF_CALLS = Ref(0)   # calls of the N hook (diagnostic)
-const NEFF_IN = Ref{Any}(nothing)   # N the first call of a step received (diagnostic)
-function install_ub_hook!(coupling::CoupledHydrology{<:SteadyStateSimulation{<:KazmierczakHydroModel}}, yelmo)
-    K24_UB_HOOK || return nothing
-    sim = coupling.sim
-    FastHydrology.N_responds_to_ub(sim.model) || return nothing
-    if BACKEND == "mirror"
-        # Fortran Yelmo calls this in every DIVA Picard iteration with the iteration's basal speed
-        # [m/yr] on aa-nodes and takes N [Pa] back (yelmo_set_neff_callback!). The geometry, rate
-        # factor and the routing are those of this step's `couple_step!`, which ran just before.
-        Yelmo.yelmo_set_neff_callback!(yelmo, function (N_eff, uxy_b)
-            NEFF_CALLS[] += 1
-            NEFF_IN[] === nothing && (NEFF_IN[] = copy(N_eff))
-            FastHydrology.N_from_ub!(sim.model, sim.grid, sim.state, perYear2perSecond.(uxy_b))
-            N_eff .= sim.state.N
-            return nothing
-        end)
-        return nothing
-    end
-    yelmo.hooks.neff_from_ub = function (N_eff, ux_b, uy_b)
-        NEFF_CALLS[] += 1
-        uxy_b = yelmo.dyn.uxy_b   # scratch aa field: rebuilt by Yelmo's end-of-step diagnostics
-        Yelmo.calc_magnitude_from_staggered!(uxy_b, ux_b, uy_b, yelmo.tpo.f_ice_dyn)
-        sim.state.mask   .= _fh_mask(yelmo)
-        sim.state.h      .= interior(yelmo.tpo.H_ice, :, :, 1)
-        sim.model.A_visc .= _A_visc(yelmo)
-        FastHydrology.N_from_ub!(sim.model, sim.grid, sim.state, perYear2perSecond.(interior(uxy_b, :, :, 1)))
-        interior(N_eff, :, :, 1) .= sim.state.N
-        return nothing
-    end
-    return nothing
-end
-
-"""Copy FastHydrology outputs → Yelmo boundary fields (K24)."""
-function FastHydrology_to_Yelmo_K24!(yelmo, sim)
-    yelmo.dyn.N_eff .= sim.state.N   # effective pressure
-    # W is not handed over: no Yelmo physics reads it here (see FastHydrology_to_Yelmo_Shakti!)
-    C_frz = FastHydrology.freeze_on_capacity!(zeros(size(interior(yelmo.dyn.N_eff, :, :, 1))), sim.model, sim.grid, sim.state)
-    _push_exchange!(yelmo; C_frz = C_frz, Q_diss = Array(sim.model.Q_diss))
-end
-
-# ── Coupling dispatch (per active FastHydrology model) ────────────────────────
-
-"""Advance the hydrology model by one Yelmo timestep and push results back, dispatched on
-whichever FastHydrology model is active in `sim`. `frozen_bed_threshold` (see
-`Kryonomos.settings().frozen_bed_threshold`) is accepted by every method for a uniform call site in `step!`
-below, but only the Shakti method does anything with it -- K24/HAB have no FROZEN_BED concept."""
-function couple_step!(::KazmierczakHydroModel, sim, yelmo, dt; frozen_bed_threshold = nothing)
-    Yelmo_to_FastHydrology_K24!(sim, yelmo)
-    FastHydrology.run!(sim)
-    FastHydrology_to_Yelmo_K24!(yelmo, sim)
-end
-
 
 # ── Plotting (dispatched on simulation type) ──────────────────────────────────
 

@@ -128,16 +128,14 @@ Every setting is an environment variable. The main ones:
 | `KRYO_PROJECT` | `examples/` | Julia environment to run in |
 | `CODING_DIR` | folder holding this repo | where `Yelmo.jl` is |
 
-The coupling's own settings (Shakti's sheet, solver, frozen bed, ...) are listed with their
+The coupling's own settings (K24's bed type, Shakti's sheet and solver, the frozen bed, ...) are listed with their
 defaults in the docstring of `Kryonomos.Settings` (`src/settings.jl`). They are read from the
 environment when a run first needs them, or set from a script:
 
 ```julia
 using Kryonomos
-settings!(dt_yelmo_yr = 0.05, frozen_bed_threshold = nothing)
+settings!(dt_yelmo_yr = 0.05, k24_kappa = :mixed_smooth)
 ```
-
-K24's `K24_*` knobs are in the drivers, each next to its definition with a comment.
 
 ### Faster start: a system image
 
@@ -163,9 +161,9 @@ src/
   settings.jl                         constants and run settings (Settings, settings!)
   framework.jl                        coupling types, time loop (Kryonomos.run!), output
   yelmo.jl                            the Yelmo side of every coupling (init_yelmo, masks, basal terms)
-  shakti.jl, hab.jl, aguamenti.jl     one file per hydrology model
+  k24.jl, hab.jl, shakti.jl, aguamenti.jl   one file per hydrology model
 examples/fasthydrology/
-  Antarctica_yelmo-fasthydrology.jl   driver: Yelmo setup, K24 coupling, main()
+  Antarctica_yelmo-fasthydrology.jl   driver: Yelmo setup for the domain, main()
   Greenland_yelmo-fasthydrology.jl    the same for Greenland
   *_ismip7_mirror.nml                 Yelmo namelists of the ISMIP7 restarts
   run_albedo.sh                       Slurm job script
@@ -184,9 +182,8 @@ Kryonomos.run!(coupling, yelmo; dt = 2.0, time_end = 4.0, output = open_output(y
 ```
 
 A new hydrology model plugs in by adding a method to `Kryonomos.couple_step!` (steady-state
-models) or `Kryonomos._step!` (time-evolving models), as the drivers do for K24. See
-`src/framework.jl`. The K24 coupling stays in the drivers because its Antarctica version carries
-spin-up experiments. Unit tests: `julia --project=examples test/runtests.jl`.
+models) or `Kryonomos._step!` (time-evolving models), as `src/k24.jl` and `src/shakti.jl` do. See
+`src/framework.jl`. Unit tests: `julia --project=examples test/runtests.jl`.
 
 ## Ice sheet ↔ solid Earth (`examples/fastisostasy/`)
 

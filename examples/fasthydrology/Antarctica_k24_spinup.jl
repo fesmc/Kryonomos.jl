@@ -44,11 +44,12 @@
 ##                    state (the restarts written here hold no isostasy state)
 ##   YELMO_INPUT_DIR  input/ of the yelmo build libyelmo_c_api.so came from
 ##   YELMOX_CAPI_DIR  see yelmox_capi.jl
-## plus the K24 knobs of Antarctica_yelmo-fasthydrology.jl (K24_KAPPA, K24_FRICTION, K24_N_MIN, ...);
+## plus the K24 options of Kryonomos.Settings (K24_KAPPA, K24_FRICTION, K24_N_MIN, ...);
 ## FASTHYDRO_BACKEND must be "mirror".
 
 ENV["KRYO_NO_MAIN"] = "1"
-include(joinpath(@__DIR__, "Antarctica_yelmo-fasthydrology.jl"))   # K24 build / push / pull, DIVA callback, knobs
+include(joinpath(@__DIR__, "Antarctica_yelmo-fasthydrology.jl"))   # domain setup (Yelmo build, namelist)
+using Kryonomos: K24_PD_BED, K24_FROZEN, K24_RELAX_N_ON, NEFF_CALLS, NEFF_TIME   # K24 run state (src/k24.jl)
 include(joinpath(@__DIR__, "yelmox_capi.jl"))
 using Yelmo.YelmoMirrorPar: parse_nml_file
 using Printf
@@ -348,7 +349,8 @@ function setup()
     cd(SPIN_RUNDIR)
     nml = parse_nml_file(nmlfile)
     o = load_opt(nml)
-    @info "K24 spin-up" SPIN_HYDRO REF_DIR SPIN_RUNDIR T_END K24_RELAX_QT K24_TAU_N K24_TAU_SRC K24_HOLD K24_W_SAT K24_COLD_ABSORB K24_FREEZE_DEMAND K24_FROZEN_BED K24_FROZEN_HYST SPIN_CB_INIT SPIN_CF_REF K24_KAPPA K24_KAPPA_BED K24_FRICTION K24_N_MIN K24_KAMB86 K24_UB_HOOK K24_SLIDING K24_A_BASAL = Kryonomos.settings().basal_rate_factor G_SOURCE = Kryonomos.settings().g_source opt = o
+    ks = Kryonomos.settings()
+    @info "K24 spin-up" SPIN_HYDRO REF_DIR SPIN_RUNDIR T_END K24_RELAX_QT = ks.k24_relax_qt K24_TAU_N = ks.k24_tau_n K24_TAU_SRC = ks.k24_tau_src K24_HOLD = ks.k24_hold K24_W_SAT = ks.k24_w_sat K24_COLD_ABSORB = ks.k24_cold_absorb K24_FREEZE_DEMAND = ks.k24_freeze_demand K24_FROZEN_BED = ks.k24_frozen_bed K24_FROZEN_HYST = ks.k24_frozen_hyst SPIN_CB_INIT SPIN_CF_REF K24_KAPPA = ks.k24_kappa K24_KAPPA_BED = ks.k24_kappa_bed K24_FRICTION = ks.k24_friction K24_N_MIN = ks.k24_n_min K24_KAMB86 = ks.k24_kamb86 K24_UB_HOOK = ks.k24_ub_hook K24_SLIDING = ks.k24_sliding K24_A_BASAL = ks.basal_rate_factor G_SOURCE = ks.g_source opt = o
 
     p = YelmoMirrorParameters("k24spin")
     t0 = isempty(SPIN_START) ? 0.0 :
@@ -392,7 +394,7 @@ function setup()
     climate_and_marine!(y, t0, dx)
     maximum(abs.(esm_get_var2D!(zeros(nx, ny), "Qd_ann"))) == 0.0 || @warn "esm Qd_ann is non-zero (subglacial discharge is not coupled here)"
 
-    if SPIN_HYDRO == "k24" && K24_KAPPA_BED == "pd"
+    if SPIN_HYDRO == "k24" && Kryonomos.settings().k24_kappa_bed == "pd"
         # Yelmo's present-day reference bed (bnd%z_bed_ref, the observed bed after Yelmo's topography
         # initialisation, before any isostatic change); cross-checked against the observation file
         K24_PD_BED[] = fld(y.bnd.z_bed_ref)

@@ -7,6 +7,7 @@
 # Reference (Fortran, GRL-16KM, 2 yr in 0.1 yr steps): 3215 cycling cells without the hook, 95-562 with it.
 ENV["KRYO_NO_MAIN"] = "1"
 include(joinpath(@__DIR__, "Greenland_yelmo-fasthydrology.jl"))
+using Kryonomos: NEFF_CALLS, NEFF_IN, Yelmo_to_FastHydrology_K24!   # K24 coupling internals (src/k24.jl)
 
 # WARM=1: start from the ISMIP7 15 kyr GRL-16KM spin-up restart (optimised friction, spun-up
 # temperature) instead of the cold InitMIP start. Parameters from the ISMIP7 namelist as the Julia
@@ -24,7 +25,7 @@ end
 
 function main_cycles(outdir, dt, time_end)
     mkpath(outdir)
-        @info "K24 on Yelmo ($BACKEND)" hook = K24_UB_HOOK sliding = K24_SLIDING dt time_end
+        @info "K24 on Yelmo ($BACKEND)" hook = settings().k24_ub_hook sliding = settings().k24_sliding dt time_end
 
     fortran_k24 = get(ENV, "YELMO_YHYD_K24", "0") == "1"   # no Julia hydrology: Fortran Yelmo runs K24 (and its own hook)
     yelmo    = get(ENV, "WARM", "0") == "1" ? setup_warm() : setup_yelmo(; external_neff = !fortran_k24)
@@ -51,7 +52,7 @@ function main_cycles(outdir, dt, time_end)
     for k in 1:nsteps
         t0 = time()
         Nprev = copy(interior(yelmo.dyn.N_eff, :, :, 1)); NEFF_IN[] = nothing
-        step!(coupling, yelmo, k * dt, dt)
+        Kryonomos.step!(coupling, yelmo, k * dt, dt)
         if NEFF_IN[] !== nothing   # N the step started with (full K24 update) vs the previous step's final N
             gm = interior(yelmo.tpo.f_grnd, :, :, 1) .> 0.5
             r = abs.(NEFF_IN[] .- Nprev)[gm] ./ max.(abs.(Nprev[gm]), 1e3)

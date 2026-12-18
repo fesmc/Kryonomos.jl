@@ -29,6 +29,18 @@ using Kryonomos: Settings, settings_from_env, validate, dt_shakti_yr, time_end_s
         @test settings().shakti_sheet == "glads2"
         settings!(Settings())
     end
+    @testset "K24 settings" begin
+        k = withenv(settings_from_env, "K24_KAPPA" => "mixed_smooth", "K24_UB_HOOK" => "0", "K24_HOLD" => "A, geom",
+                    "K24_FROZEN_BED" => "-0.5", "K24_TAU_N" => "10")
+        @test k.k24_kappa === :mixed_smooth && !k.k24_ub_hook && k.k24_hold == Set(["A", "geom"])
+        @test k.k24_frozen_bed == -0.5 && k.k24_tau_n == 10.0
+        d = Settings()
+        @test d.k24_kappa === :hard && d.k24_ub_hook && isempty(d.k24_hold) && d.k24_frozen_bed === nothing
+        @test d.k24_sliding == "field" && d.k24_friction == "cell" && d.k24_relax_qt == 1.0
+        @test_throws ErrorException validate(Settings(k24_kappa = :rock))
+        @test_throws ErrorException validate(Settings(k24_hold = Set(["foo"])))
+        @test_throws ErrorException validate(Settings(k24_friction = "edges"))
+    end
     @testset "namelist editing" begin
         txt = "&yelmo\n restart = 'none'\n dt_min = 0.1\n/\n&ytherm\n method = 'temp'\n/\n"
         t2 = _nml_set(txt, "ytherm", "method", "enth")

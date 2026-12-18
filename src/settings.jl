@@ -42,6 +42,28 @@ time they are needed (at run time, so a precompiled package still sees the job's
 | `aguamenti_ub_hook`     | `AGUAMENTI_UB_HOOK` (=1) | true     | Aguamenti's N in every DIVA iteration (Mirror)      |
 | `output_dt_yr`          | `OUTPUT_DT_YR`           | end      | output interval [yr]; `nothing`/end: start and end; 0: none |
 | `push_exchange`         | -                        | true     | hand C_frz and the water-side heat to Yelmo (Mirror) |
+
+K24 (`src/k24.jl` describes each option where it is used):
+
+| field                   | environment variable     | default  |                                                     |
+|:------------------------|:-------------------------|:---------|:----------------------------------------------------|
+| `k24_sliding`           | `K24_SLIDING`            | field    | frictional heat from Yelmo's tau_b, or none         |
+| `k24_ub_hook`           | `K24_UB_HOOK` (≠ 0)      | true     | K24's N in every DIVA iteration                     |
+| `k24_kappa`             | `K24_KAPPA`              | hard     | bed type: hard, soft, mixed or mixed_smooth         |
+| `k24_kappa_bed`         | `K24_KAPPA_BED`          | pd       | bed of the bed type: present-day (pd) or now        |
+| `k24_friction`          | `K24_FRICTION`           | cell     | frictional heat on cells, faces or nodes            |
+| `k24_n_min`             | `K24_N_MIN`              | 0        | floor on N_inf [Pa]                                 |
+| `k24_kamb86`            | `K24_KAMB86`             | 0        | Kamb & Echelmeyer coupling length [ice thicknesses] |
+| `k24_frozen_bed`        | `K24_FROZEN_BED`         | none     | T'_b [K] below which the bed is dry and frozen      |
+| `k24_frozen_hyst`       | `K24_FROZEN_HYST`        | 0.5      | a frozen cell thaws at k24_frozen_bed + this [K]    |
+| `k24_w_sat`             | `K24_W_SAT`              | 0        | wetness blend of N [m]; 0: off                      |
+| `k24_tau_n`             | `K24_TAU_N`              | 0        | time relaxation of N [yr]; 0: off                   |
+| `k24_relax_qt`          | `K24_RELAX_QT`           | 1        | under-relaxation of q_T; 1: off                     |
+| `k24_cold_absorb`       | `K24_COLD_ABSORB`        | none     | same-step freeze-on at cold bases [K] (stale)       |
+| `k24_freeze_demand`     | `K24_FREEZE_DEMAND` (≠ 0)| false    | demand-limited same-step freeze-on                  |
+| `k24_cfrz_off`          | `K24_CFRZ_OFF` (≠ 0)     | false    | hand Yelmo no freeze-on capacity (diagnostic)       |
+| `k24_tau_src`           | `K24_TAU_SRC`            | 0        | thermal memory of the melt source [yr]; 0: off      |
+| `k24_hold`              | `K24_HOLD`               | (empty)  | comma list of pathways to hold (diagnostic)         |
 """
 Base.@kwdef struct Settings
     dt_shakti_hours::Float64       = 2.0
@@ -64,7 +86,28 @@ Base.@kwdef struct Settings
     aguamenti_ub_hook::Bool        = true
     output_dt_yr::Union{Nothing, Float64} = nothing
     push_exchange::Bool            = true
+    k24_sliding::String            = "field"
+    k24_ub_hook::Bool              = true
+    k24_kappa::Symbol              = :hard
+    k24_kappa_bed::String          = "pd"
+    k24_friction::String           = "cell"
+    k24_n_min::Float64             = 0.0
+    k24_kamb86::Float64            = 0.0
+    k24_frozen_bed::Union{Nothing, Float64} = nothing
+    k24_frozen_hyst::Float64       = 0.5
+    k24_w_sat::Float64             = 0.0
+    k24_tau_n::Float64             = 0.0
+    k24_relax_qt::Float64          = 1.0
+    k24_cold_absorb::Union{Nothing, Float64} = nothing
+    k24_freeze_demand::Bool        = false
+    k24_cfrz_off::Bool             = false
+    k24_tau_src::Float64           = 0.0
+    k24_hold::Set{String}          = Set{String}()
 end
+
+# Field by field, so that settings holding equal sets compare equal
+Base.:(==)(a::Settings, b::Settings) = all(getfield(a, f) == getfield(b, f) for f in fieldnames(Settings))
+Base.hash(s::Settings, h::UInt) = hash(Tuple(getfield(s, f) for f in fieldnames(Settings)), h)
 
 """Shakti's step [yr]."""
 dt_shakti_yr(s::Settings = settings()) = s.dt_shakti_hours * 3600 / SEC_YEAR
@@ -100,7 +143,24 @@ function settings_from_env()
         g_source              = _env("SHAKTI_G_SOURCE", "rock"),
         basal_rate_factor     = _env("K24_A_BASAL", "1") != "0",
         aguamenti_ub_hook     = _env("AGUAMENTI_UB_HOOK", "1") == "1",
-        output_dt_yr          = _env_none("OUTPUT_DT_YR", "end"))
+        output_dt_yr          = _env_none("OUTPUT_DT_YR", "end"),
+        k24_sliding           = _env("K24_SLIDING", "field"),
+        k24_ub_hook           = _env("K24_UB_HOOK", "1") != "0",
+        k24_kappa             = Symbol(_env("K24_KAPPA", "hard")),
+        k24_kappa_bed         = _env("K24_KAPPA_BED", "pd"),
+        k24_friction          = _env("K24_FRICTION", "cell"),
+        k24_n_min             = _env_float("K24_N_MIN", "0.0"),
+        k24_kamb86            = _env_float("K24_KAMB86", "0.0"),
+        k24_frozen_bed        = _env_none("K24_FROZEN_BED", "none"),
+        k24_frozen_hyst       = _env_float("K24_FROZEN_HYST", "0.5"),
+        k24_w_sat             = _env_float("K24_W_SAT", "0.0"),
+        k24_tau_n             = _env_float("K24_TAU_N", "0.0"),
+        k24_relax_qt          = _env_float("K24_RELAX_QT", "1.0"),
+        k24_cold_absorb       = _env_none("K24_COLD_ABSORB", "none"),
+        k24_freeze_demand     = _env("K24_FREEZE_DEMAND", "0") != "0",
+        k24_cfrz_off          = _env("K24_CFRZ_OFF", "0") != "0",
+        k24_tau_src           = _env_float("K24_TAU_SRC", "0.0"),
+        k24_hold              = Set{String}(filter(!isempty, strip.(split(_env("K24_HOLD", ""), ",")))))
 end
 
 """Error on settings that cannot work; returns `s`."""
@@ -115,6 +175,16 @@ function validate(s::Settings)
     s.frozen_bed_threshold !== nothing && s.frozen_bed_threshold + s.frozen_bed_hysteresis > 0 &&
         error("FROZEN_BED_THRESHOLD + FROZEN_BED_HYSTERESIS = $(s.frozen_bed_threshold + s.frozen_bed_hysteresis) > 0: " *
               "T_prime_b <= 0, so frozen cells would never thaw")
+    s.k24_sliding in ("field", "none") || error("K24_SLIDING must be \"field\" or \"none\", got \"$(s.k24_sliding)\"")
+    s.k24_kappa in (:hard, :soft, :mixed, :mixed_smooth) ||
+        error("K24_KAPPA must be hard, soft, mixed or mixed_smooth, got $(s.k24_kappa)")
+    s.k24_kappa_bed in ("pd", "now") || error("K24_KAPPA_BED must be \"pd\" or \"now\", got \"$(s.k24_kappa_bed)\"")
+    s.k24_friction in ("cell", "faces", "nodes") ||
+        error("K24_FRICTION must be \"cell\", \"faces\" or \"nodes\", got \"$(s.k24_friction)\"")
+    issubset(s.k24_hold, ("source", "fric", "qT", "A", "routing", "geom")) ||
+        error("K24_HOLD: unknown item in $(s.k24_hold) (source, fric, qT, A, routing, geom)")
+    s.k24_cold_absorb === nothing ||
+        @warn "K24_COLD_ABSORB assumes Yelmo's removed cap_cold_tol test (yelmo 10634c9): not re-derived"
     return s
 end
 

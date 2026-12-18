@@ -1,13 +1,7 @@
-## Antarctica counterpart of Greenland_example_yelmo-fasthydro.jl -- same coupling recipe
-## (FastHydrology K24/HAB/Shakti <-> Yelmo, both backends), different domain. Read that
-## script first; this one is deliberately structured identically (same function names, same
-## order) so the two are easy to diff. Domain-specific pieces only: input data (191x191 @
-## 32km vs 106x181 @ 16km), the Antarctica_mirror.nml Mirror namelist, and PLOT_DIR (its own
-## subdirectory, so this never overwrites the Greenland script's plots).
-##
-## Forcing: the default ismip7 setup restarts from the ISMIP7 ANT-32KM spin-up j32_ours and keeps
-## its own smb/T_srf/Q_geo; the tutorial setup gets RACMO2.3 smb/T_srf and a constant Q_geo
-## (apply_forcing_mirror!). Before, no forcing was set at all (a 0 K surface, no geothermal heat).
+## Two-way coupling of YelmoMirror (Yelmo's Fortran core) with a subglacial hydrology model, Antarctica.
+## Antarctica twin of Greenland_yelmo-fasthydrology.jl: same structure and function names, so the two diff cleanly.
+## Restarts from the yelmox ISMIP7 spin-up on ANT_GRID (ANT-16KM or ANT-32KM), which carries its own forcing.
+## FASTHYDRO_BRANCH picks the hydrology (1 none, 2 K24, 3 HAB, 4 Shakti, 5 Aguamenti). How to run: README.md.
 
 ## Preamble ############################################################
 # Run from examples/: that is where Project.toml/Manifest.toml live, and where the
@@ -38,28 +32,22 @@ using Shakti
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
-# CODING_DIR defaults to this machine's layout but is overridable (e.g. on a cluster where
-# sibling repos live somewhere else) via the CODING_DIR environment variable.
-const CODING_DIR                   = get(ENV, "CODING_DIR", "/Users/taange001/Documents/Coding")
+# CODING_DIR: the folder holding Yelmo.jl (and its benchmarks). Defaults to the folder this repository sits in, so
+# sibling checkouts (Kryonomos.jl, Yelmo.jl, Shakti.jl, FastHydrology.jl side by side) need no setting.
+const CODING_DIR                   = get(ENV, "CODING_DIR", normpath(joinpath(@__DIR__, "..", "..", "..")))
 const YELMO_PROJECT                = joinpath(CODING_DIR, "Yelmo.jl")
 const ICE_SHEET_BENCHMARKS_PROJECT = joinpath(YELMO_PROJECT, "benchmarks/IceSheetBenchmarks")
 const RUN_DIR                      = @__DIR__
-# Unlike Greenland's InitMIP-GRL data (committed inside Yelmo.jl/benchmarks/), no equivalent
-# official Antarctica benchmark dataset exists there -- this uses the same locally-transferred
-# ice_data/Antarctica/ANT-32KM/ files tutorial_yelmo_antarctica.jl uses (see that script's
-# header comment: BedMachine topography, RACMO climate, no velocity/age product transferred).
+# Antarctica input data (Julia backend): examples/ice_data/Antarctica/<ANT_GRID>/ (BedMachine topography).
 # ANT_GRID picks the grid ("ANT-32KM" default, or "ANT-16KM"): data files, the Mirror namelist's
 # &yelmo grid_name and the default ISMIP7 restart all follow it. The ISMIP7 Yelmo namelists of the 32 km
 # (j32_ours) and 16 km (spinup_ANT-16KM_javi) spin-ups differ only in grid_name.
 const ANT_GRID                     = get(ENV, "ANT_GRID", "ANT-32KM")
 ANT_GRID in ("ANT-32KM", "ANT-16KM") || error("ANT_GRID must be 'ANT-32KM' or 'ANT-16KM', got '$ANT_GRID'")
 const DATA_DIR                     = joinpath(dirname(RUN_DIR), "ice_data", "Antarctica", ANT_GRID)
-const PLOT_DIR                     = joinpath(dirname(RUN_DIR), "plots", "antarctica")   # own subdirectory,
-    # so this never collides with Greenland_example_yelmo-fasthydro.jl's plots/*.png
 
-# Reuses run01/Greenland.nml's physics/solver settings verbatim -- same simplification
-# tutorial_yelmo_antarctica.jl makes (see its header comment): every knob it sets is
-# domain-agnostic Yelmo config, so this only has to teach the *data* side of a new domain.
+# Julia backend: reuses run01/Greenland.nml's physics/solver settings verbatim -- every knob it sets is
+# domain-agnostic Yelmo config, so only the *data* side differs per domain.
 const YELMO_NML          = joinpath(dirname(RUN_DIR), "run01", "Greenland.nml")   # lives inside this repo, so always relative to it
 const YELMO_REGIONS_FILE = joinpath(DATA_DIR, "$(ANT_GRID)_REGIONS.nc")
 const YELMO_BASINS_FILE  = joinpath(DATA_DIR, "$(ANT_GRID)_BASINS-nasa.nc")
@@ -73,12 +61,6 @@ const YELMO_TOPO_FILE    = joinpath(DATA_DIR, "$(ANT_GRID)_TOPO-BedMachine.nc")
 const RHO_I = 910.0
 const RHO_W = 1000.0
 const L_ICE = 333500.0
-
-# Forcing for the "tutorial" Mirror setup (as tutorial_yelmo_antarctica.jl): RACMO2.3 1981-2010
-# monthly means, constant geothermal flux and shelf melt.
-const CLIMATE_FILE   = joinpath(DATA_DIR, "RACMO2.3", "$(ANT_GRID)_RACMO23-ERAINT-HYBRID_1981-2010.nc")
-const Q_GEO_CONST    = 55.0   # [mW/m^2]
-const BMB_SHLF_CONST = -0.5   # [m/yr]
 
 # ── Basal source terms and the hydrology -> thermodynamics exchange ──────────
 # K24 and Shakti build their water source from the terms of the basal melt rate: geothermal heat G,
@@ -178,16 +160,11 @@ end
 """Push the hydrology's capacity and water-side heat into Yelmo (SI units); Mirror backend only."""
 _push_exchange!(yelmo; kwargs...) = BACKEND == "mirror" ? Yelmo.yelmo_set_hydrology_exchange!(yelmo; kwargs...) : nothing
 
-# Outer (Yelmo) timestep and total run length, shared by every coupling branch. K24/HAB are
-# steady-state (no internal dt of their own -- they just re-solve from whatever Yelmo state is
-# pushed in each step), so DT_YR only really matters for Shakti, which is genuinely time-evolving:
-# its own internal dt (see build_hydrology_sim_Shakti) is set equal to DT_YR (in seconds) rather
-# than sub-cycled at Shakti's own finer native timestep, so one Shakti step covers exactly one
-# Yelmo step. This is deliberately not physically resolved for Shakti's fast subglacial-flow
-# timescale -- kept cheap (few steps) purely to check the push/step/pull cycle runs end to end and
-# every field is properly refreshed, not to produce a physically converged Shakti run.
-const DT_YR       = 2.0
-const TIME_END_YR = 4.0
+# Yelmo step and run length of the steady-state branches (none, K24, HAB, Aguamenti): their hydrology has no
+# time step of its own and is re-solved from the Yelmo state at every coupling step. The Shakti branch is
+# prognostic and has its own steps: DT_SHAKTI_HOURS, DT_YELMO_YR and TIME_END_SHAKTI_DAYS (coupling/shakti.jl).
+const DT_YR       = parse(Float64, get(ENV, "DT_YR", "2.0"))
+const TIME_END_YR = parse(Float64, get(ENV, "TIME_END_YR", "4.0"))
 
 # Shakti coupling (Shakti >= 1.0): its configuration (SHAKTI_SHEET, SHAKTI_SOLVER, DT_SHAKTI_HOURS,
 # DT_YELMO_YR, FROZEN_BED_THRESHOLD, ...) and the Yelmo <-> Shakti exchange, shared with the other
@@ -219,36 +196,33 @@ const BACKEND = lowercase(get(ENV, "FASTHYDRO_BACKEND", "mirror"))
 BACKEND in ("yelmo", "mirror") ||
     error("FASTHYDRO_BACKEND must be 'yelmo' or 'mirror', got '$BACKEND'")
 
-# Mirror-only: own nml (not YELMO_NML domain-overridden) since Antarctica's real datasets use
-# different filename templates (BedMachine/RACMO, not M17/MARv3.11) that the nml's
-# ice_data/{domain}/{grid_name}/... paths encode directly, and its &yelmo_data pd_*_load
-# flags are turned off (no velocity/age product transferred for this domain) -- see that
-# file's own header comment. Shared with tutorial_yelmo_antarctica.jl, not duplicated here.
-const YELMO_NML_MIRROR = joinpath(dirname(RUN_DIR), "tutorial", "Antarctica_mirror.nml")
-
-# MIRROR_SETUP = "ismip7" (default): the ISMIP7 ANT-32KM spin-up j32_ours of yelmox (Javi's parameters,
-# basin-wise tf_corr; reproduces his reference run), restarted from its 30 kyr state (optimised
-# friction, spun-up temperature, its own smb/T_srf/Q_geo), with the namelist
-# Antarctica_ismip7_mirror.nml passed to Fortran verbatim (YelmoMirror's nml_file). Not
-# spinup_ANT-32KM_full (collapsed: H_ice = 0, broken T_srf/smb).
-# "tutorial": the older ANT-32KM cold start (YELMO_NML_MIRROR, RACMO forcing pushed from Julia).
-const MIRROR_SETUP      = get(ENV, "MIRROR_SETUP", "ismip7")
+# The Mirror setup: the ISMIP7 spin-up of yelmox for this domain, restarted from its final state (optimised
+# friction, spun-up temperature, its own smb/T_srf/Q_geo), with Antarctica_ismip7_mirror.nml handed to Fortran verbatim
+# (YelmoMirror's nml_file). ISMIP7_RESTART (or YELMO_RESTART) picks another restart file.
+get(ENV, "MIRROR_SETUP", "ismip7") == "ismip7" || error("MIRROR_SETUP: only \"ismip7\" exists (the old \"tutorial\" " *
+    "cold start was removed: its namelists were never part of the repository)")
 const YELMO_NML_ISMIP7  = joinpath(RUN_DIR, "Antarctica_ismip7_mirror.nml")
 const ISMIP7_RESTART_DEFAULT = Dict(
     "ANT-32KM" => joinpath(homedir(), "yelmox/output/ismip7_ant/j32_ours/restart-30.000-kyr/yelmo_restart.nc"),
     "ANT-16KM" => "/albedo/work/user/taange001/yelmox_output/ismip7_ant/spinup_ANT-16KM_javi/seg3/restart-15.000-kyr/yelmo_restart.nc")
 const ISMIP7_RESTART    = get(ENV, "ISMIP7_RESTART", ISMIP7_RESTART_DEFAULT[ANT_GRID])
 
-# Mirror-only workaround: YelmoMirror's Fortran-side yelmo_init cannot safely be called a
-# second time in the same process when building from a file-based grid (grid=nothing, as
-# build_yelmo_mirror does below) -- observed to crash in ydyn_alloc ("allocatable array is
-# already allocated") on the second of four sequential branch builds. This is a pre-existing
-# Fortran-side issue unrelated to the hydrology coupling this script tests (crashes allocating
-# plain velocity-diagnostic arrays, nothing hydrology- or N_eff-specific), not root-caused here
-# -- out of scope for wiring up the coupling. Workaround: run one branch per process. When set,
-# FASTHYDRO_BRANCH restricts main()'s loop to that single 1-based branch index; unset (the
-# "yelmo" backend's normal mode) runs all four branches in one process, as before.
+# FASTHYDRO_BRANCH picks the coupling: 1 or "none" (Yelmo's own N_eff), 2 or "k24" (Kazmierczak et al. 2024),
+# 3 or "hab" (height above buoyancy), 4 or "shakti", 5 or "aguamenti". YelmoMirror's Fortran yelmo_init cannot run twice
+# in one process ("allocatable array is already allocated" in ydyn_alloc), so on the Mirror backend each run takes
+# exactly one branch; the Julia backend (FASTHYDRO_BACKEND=yelmo) runs every branch in turn when it is unset.
 const BRANCH_SEL = get(ENV, "FASTHYDRO_BRANCH", "")
+const BRANCH_NAMES = ["none", "k24", "hab", "shakti", "aguamenti"]
+function _branch_indices(n)
+    if isempty(BRANCH_SEL)
+        BACKEND == "mirror" && error("Set FASTHYDRO_BRANCH to the coupling to run: " *
+            join(("$i/$(BRANCH_NAMES[i])" for i in 1:n), ", ") * " (YelmoMirror runs one branch per process).")
+        return 1:n
+    end
+    i = something(tryparse(Int, BRANCH_SEL), findfirst(==(lowercase(BRANCH_SEL)), BRANCH_NAMES), 0)
+    1 <= i <= n || error("FASTHYDRO_BRANCH = \"$BRANCH_SEL\": use 1-$n or one of $(BRANCH_NAMES[1:n])")
+    return [i]
+end
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -273,7 +247,7 @@ function build_yelmo_parameters(; external_neff::Bool)
 
     # YELMO_NML (shared with the Greenland script) has domain = "Greenland" baked into its
     # &yelmo block; override it explicitly since nothing else here re-derives it from the
-    # "Antarctica" name label above (matches tutorial_yelmo_antarctica.jl's build_yelmo_parameters).
+    # "Antarctica" name label above.
     yelmo = _override_field(p.yelmo, :domain, "Antarctica")
     p     = _override_field(p, :yelmo, yelmo)
 
@@ -323,62 +297,6 @@ function build_yelmo(; external_neff::Bool)
     return p, y
 end
 
-"""Mirror counterpart of `build_yelmo_parameters`. `external_neff = true` overrides
-`hyd.bkt_N_closure` to `-1` -- the same flag as the Julia backend's `yhyd.bkt_N_closure = -1`
-(see `build_yelmo_parameters`'s docstring for the full rationale, and
-`yelmo/src/yelmo_dynamics.f90::calc_ydyn_neff` for the Fortran-side bypass this flag controls).
-Same contract as the Julia backend: only appropriate for a branch that will actually push
-N_eff every step. "No coupling" must pass `external_neff = false` and keep the shared nml's own
-&yhyd default (`bkt_N_closure = 3`, till closure), so `calc_ydyn_neff` keeps recomputing `dyn%now%N_eff`
-from `hyd%now%N` (FastHydrology's till closure) every step -- nothing ever pushes N_eff for
-that branch, same reasoning as `bkt_N_closure = 3` on the Julia side."""
-function build_yelmo_parameters_mirror(; external_neff::Bool)
-    p = YelmoMirrorParameters(YELMO_NML_MIRROR, "Antarctica")
-
-    if external_neff
-        hyd = _override_field(p.hyd, :bkt_N_closure, -1)
-        p   = _override_field(p, :hyd, hyd)
-        # the external hydrology also supplies the freeze-on capacity (see _push_exchange!); the
-        # capacity basal BC exists only in the enthalpy solver
-        ytherm = _override_field(p.ytherm, :cap_source, "hyd")
-        ytherm = _override_field(ytherm, :method, "enth")
-        p      = _override_field(p, :ytherm, ytherm)
-    end
-
-    return p
-end
-
-"""Mirror counterpart of `build_yelmo`. Unlike the Julia backend, Mirror's Fortran-side
-`yelmo_init` reads topography/masks/regions itself from the nml's own
-`ice_data/{domain}/{grid_name}/...` path templates, resolved relative to the process's current
-working directory (`RUN_DIR`, since the preamble `cd`s there) -- see
-`examples/ice_data/Antarctica/ANT-32KM/` for the symlinks this relies on (same data as
-DATA_DIR, under the exact filenames the nml expects). No `init_topo_load!`/`init_masks!`
-equivalent is needed here; Fortran does that itself during `yelmo_init`."""
-_read2d_monthly_mean!(dest::AbstractMatrix, filename, varname) =
-    NCDataset(ds -> (dest .= dropdims(mean(ds[varname][:, :, :]; dims = 3); dims = 3)), filename)
-
-"""Forcing for the "tutorial" setup (as tutorial_yelmo_antarctica.jl's apply_forcing_mirror!). Without
-it the Fortran side runs with smb = T_srf = Q_geo = 0 (T_srf in K)."""
-function apply_forcing_mirror!(y, rho_ice, rho_w)
-    smb_conv  = 365.25 * 1.0e-3 * rho_w / rho_ice
-    smb_raw   = zeros(size(interior(y.bnd.smb_ref))[1:2])
-    T_srf_raw = zeros(size(smb_raw))
-    _read2d_monthly_mean!(smb_raw,   CLIMATE_FILE, "smb")
-    _read2d_monthly_mean!(T_srf_raw, CLIMATE_FILE, "T_srf")
-    interior(y.bnd.smb_ref)[:, :, 1] .= smb_raw .* smb_conv
-    interior(y.bnd.T_srf)[:, :, 1]   .= T_srf_raw
-    smb   = @view interior(y.bnd.smb_ref)[:, :, 1]
-    H_ice = @view interior(y.tpo.H_ice)[:, :, 1]
-    @. smb = ifelse(H_ice <= 0.0, smb - 2.0, smb)
-    fill!(interior(y.bnd.Q_geo), Q_GEO_CONST)
-    fill!(interior(y.bnd.bmb_shlf), BMB_SHLF_CONST)
-    fill!(interior(y.bnd.z_sl), 0.0)
-    return y
-end
-
-
-
 """The ISMIP7 namelist for one run: restart from `restart`, enthalpy thermodynamics with the capacity
 basal BC (capacity from the hydrology when coupled, from Yelmo's own till bucket otherwise), and N_eff
 set externally when coupled."""
@@ -394,27 +312,24 @@ function mirror_nml_ismip7(; external_neff::Bool, restart = get(ENV, "YELMO_REST
 end
 
 # rundir: one folder per Slurm job, so concurrent runs never share a namelist or output files
+"""Mirror counterpart of `build_yelmo`. Unlike the Julia backend, Mirror's Fortran-side
+`yelmo_init` reads topography/masks/regions itself from the nml's own
+`ice_data/{domain}/{grid_name}/...` path templates, resolved relative to the process's current
+working directory (`RUN_DIR`, since the preamble `cd`s there) -- see
+`examples/ice_data/Antarctica/ANT-32KM/` for the symlinks this relies on (same data as
+DATA_DIR, under the exact filenames the nml expects). No `init_topo_load!`/`init_masks!`
+equivalent is needed here; Fortran does that itself during `yelmo_init`."""
 function build_yelmo_mirror(; external_neff::Bool, alias = "fasthydro_mirror_ant",
                             rundir = joinpath(RUN_DIR, "runs", get(ENV, "SLURM_JOB_ID", "local")))
     mkpath(rundir)
     check_yelmo_build(joinpath(pkgdir(Yelmo), "yelmo", "libyelmo", "include", "libyelmo_c_api.so"))
-    if MIRROR_SETUP == "ismip7"
-        nml = joinpath(rundir, alias * "_Antarctica.nml")
-        write(nml, mirror_nml_ismip7(; external_neff))
-        p = YelmoMirrorParameters(nml, "Antarctica")   # Julia-side view (constants, dt_min, H_ice_thin)
-        y = YelmoMirror(p, 0.0; alias, rundir, overwrite = true, nml_file = nml)
-        # smb, T_srf, Q_geo, cb_ref, ... come from the restart (read in init_state!)
-    else
-        isfile(YELMO_NML_MIRROR) || error("Yelmo Mirror namelist not found: $YELMO_NML_MIRROR")
-        p = build_yelmo_parameters_mirror(; external_neff)
-        y = YelmoMirror(p, 0.0; alias, rundir, overwrite = true)
-        fill!(interior(y.bnd.H_sed), 100.0)
-        apply_forcing_mirror!(y, p.phys.rho_ice, p.phys.rho_w)
-    end
+    nml = joinpath(rundir, alias * "_Antarctica.nml")
+    write(nml, mirror_nml_ismip7(; external_neff))
+    p = YelmoMirrorParameters(nml, "Antarctica")   # Julia-side view (constants, dt_min, H_ice_thin)
+    y = YelmoMirror(p, 0.0; alias, rundir, overwrite = true, nml_file = nml)
+    # smb, T_srf, Q_geo, cb_ref, ... come from the restart (read in init_state!)
     return p, y
 end
-
-# ── Coupling type hierarchy ───────────────────────────────────────────────────
 
 # ── K24 (Kazmierczak et al. 2024): build + coupling functions ─────────────────
 
@@ -761,13 +676,11 @@ function main()
 
     # ── Run ───────────────────────────────────────────────────────────────────────
 
-    mkpath(PLOT_DIR)
-
-    @info "Running FastHydrology coupling smoke test..." backend=BACKEND dt_yr=DT_YR time_end_yr=TIME_END_YR
+    @info "Running the FastHydrology coupling" backend=BACKEND branch=BRANCH_SEL
 
     plot_title_list    = ["No coupling", "K24 coupling", "HAB coupling", "Shakti coupling", "Aguamenti coupling"]
     # external_neff must match each branch's coupling: false for "No coupling" (nothing pushes
-    # N_eff, so Yelmo's own till closure must stay active), true for the three hydrology-coupled
+    # N_eff, so Yelmo's own till closure must stay active), true for the hydrology-coupled
     # branches (see build_yelmo_parameters / setup_yelmo).
     external_neff_list = [false, true, true, true, true]
     make_coupling_list = [
@@ -778,46 +691,33 @@ function main()
         yelmo -> CoupledHydrology(build_hydrology_sim_Aguamenti(yelmo)),
     ]
 
-    # See BRANCH_SEL's definition above: unset runs all four branches in this one process
-    # (the "yelmo" backend's normal mode); set (typically by a per-branch sbatch loop for the
-    # "mirror" backend) restricts this run to just that one branch.
-    branch_indices = isempty(BRANCH_SEL) ? eachindex(make_coupling_list) : [parse(Int, BRANCH_SEL)]
+    branch_indices = _branch_indices(length(make_coupling_list))   # FASTHYDRO_BRANCH, see BRANCH_SEL
 
     for idx in branch_indices
         make_coupling = make_coupling_list[idx]
 
-        # Fresh Yelmo model per branch, so all four start from the same t=0 state --
+        # Fresh Yelmo model per branch, so all start from the same t=0 state --
         # otherwise each branch would continue from wherever the previous one left off.
         yelmo    = setup_yelmo(; external_neff = external_neff_list[idx])
         coupling = make_coupling(yelmo)
         install_ub_hook!(coupling, yelmo)
-
-        # Write to file
-        # yelmo_output_groups = [:tpo, :dyn, :thrm, :mat, :bnd]
-        # yelmo_out = init_output(yelmo, joinpath(yelmo.rundir, "yelmo.nc"); selection=OutputSelection(groups=yelmo_output_groups))
-        # write_output!(yelmo_out, yelmo)
 
         # Run the total time simulation. Shakti runs at its own much shorter/finer
         # dt/time_end (see DT_SHAKTI_YR/TIME_END_SHAKTI_YR above) -- everything else keeps
         # the shared DT_YR/TIME_END_YR.
         dt_this       = idx == 4 ? DT_SHAKTI_YR       : DT_YR
         time_end_this = idx == 4 ? TIME_END_SHAKTI_YR : TIME_END_YR
-        @time run!(coupling, yelmo; dt=dt_this, time_end=time_end_this)
-
-        # close(yelmo_out)
-
-        # Visualize fields -- headless-safe: saved to PLOT_DIR rather than displayed, since a
-        # cluster run has no display to pop a window on. "_mirror" suffix on the mirror backend
-        # keeps its plots alongside (not overwriting) the default "yelmo" backend's, so the two
-        # can be compared directly.
         slug = lowercase(replace(plot_title_list[idx], " " => "_")) * (BACKEND == "mirror" ? "_mirror" : "")
+        @time run!(coupling, yelmo; dt=dt_this, time_end=time_end_this, output=open_output(yelmo, slug))
+
+        # Plots go next to the run's namelist and output (runs/<job id>/), not to a display.
         if coupling isa CoupledHydrology
-            plot_N(coupling.sim, plot_title_list[idx]; display_flag = false, savefig_path = joinpath(PLOT_DIR, "N_$(slug).png"))
+            plot_N(coupling.sim, plot_title_list[idx]; display_flag = false, savefig_path = joinpath(yelmo.rundir, "N_$(slug).png"))
         end
         visualize_field(xnodes(yelmo.dyn.uxy_s), ynodes(yelmo.dyn.uxy_s), interior(yelmo.dyn.uxy_s, :, :, 1);
             plot_title    = "Surface horizontal velocity magnitude: " * plot_title_list[idx],
             display_flag  = false,
-            savefig_path  = joinpath(PLOT_DIR, "uxy_s_$(slug).png"),
+            savefig_path  = joinpath(yelmo.rundir, "uxy_s_$(slug).png"),
         )
 
     end

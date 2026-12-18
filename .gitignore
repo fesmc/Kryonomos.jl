@@ -55,7 +55,7 @@ examples/debug/
 examples/archive/
 
 # Symlinks into a separate Fortran yelmo checkout on this machine, not repo content
-examples/input/
+examples/input
 examples/ismip7_validation/
 examples/fasthydrology/k24_yelmo_results/
 
@@ -63,3 +63,6 @@ examples/fasthydrology/k24_yelmo_results/
 examples/fasthydrology/runs/
 examples/fasthydrology/yo_*/
 examples/fasthydrology/Greenland.nml
+
+# Job logs of examples/fasthydrology/run_albedo.sh
+kryo_*.out

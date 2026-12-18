@@ -39,11 +39,34 @@ function step!(::NoCoupling, yelmo, t, dt)
     Yelmo.step!(yelmo, dt)
 end
 
-"""Run the simulation to `time_end` using whatever coupling strategy is provided."""
-function run!(coupling::HydrologyCoupling, yelmo; dt=1.0, time_end=3.0)
-    for t in dt:dt:time_end
+# Yelmo NetCDF output, runs/<job id>/yelmo_<branch>.nc (N_eff is dyn.N_eff): OUTPUT_DT_YR = "end" (default)
+# writes the start and the end of the run, a number writes every that many years (rounded to whole
+# coupling steps), "0" writes nothing.
+const OUTPUT_DT_YR = (v = get(ENV, "OUTPUT_DT_YR", "end"); v == "end" ? nothing : parse(Float64, v))
+const OUTPUT_GROUPS = [:tpo, :dyn, :thrm, :bnd]
+# Yelmo.-qualified: FastHydrology exports a write_output! of its own
+
+"""Open the run's Yelmo output file (see `OUTPUT_DT_YR`), or return `nothing`."""
+open_output(yelmo, name) = OUTPUT_DT_YR == 0 ? nothing :
+    Yelmo.init_output(yelmo, joinpath(yelmo.rundir, "yelmo_$(name).nc"); selection = Yelmo.OutputSelection(groups = OUTPUT_GROUPS))
+
+"""Write one output slice, stamped with the coupled run's time `t` [yr]. Yelmo's own clock lags it inside a
+Shakti run, where Yelmo steps only every DT_YELMO_YR."""
+function _write_slice!(output, yelmo, t)
+    Yelmo.write_output!(output, yelmo)
+    output.ds["time"][end] = t
+end
+
+"""Run the simulation to `time_end` using whatever coupling strategy is provided. With an `output` from
+`open_output`, writes the start and then every `output_dt` years (default: the end only)."""
+function run!(coupling::HydrologyCoupling, yelmo; dt=1.0, time_end=3.0, output=nothing,
+              output_dt=something(OUTPUT_DT_YR, time_end))
+    every = max(1, round(Int, output_dt / dt))
+    output === nothing || _write_slice!(output, yelmo, 0.0)
+    for (k, t) in enumerate(dt:dt:time_end)
         step!(coupling, yelmo, t, dt)
-        # write_output!(yelmo_out, yelmo)
+        output === nothing || (k % every == 0 && _write_slice!(output, yelmo, t))
         println("t = $t yr")
     end
+    output === nothing || close(output)
 end

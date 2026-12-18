@@ -39,7 +39,7 @@ time they are needed (at run time, so a precompiled package still sees the job's
 | `picard_iters`          | `SHAKTI_PICARD_ITERS`    | 500      | Shakti's Picard iteration cap                       |
 | `g_source`              | `SHAKTI_G_SOURCE`        | rock     | heat from below: Yelmo's Q_rock, or geo (Q_geo)     |
 | `basal_rate_factor`     | `K24_A_BASAL` (≠ 0)      | true     | rate factor of the basal layer, else depth mean     |
-| `aguamenti_ub_hook`     | `AGUAMENTI_UB_HOOK` (=1) | true     | Aguamenti's N in every DIVA iteration (Mirror)      |
+| `aguamenti_ub_hook`     | `AGUAMENTI_UB_HOOK` (=1) | true     | Aguamenti's N in every DIVA iteration               |
 | `output_dt_yr`          | `OUTPUT_DT_YR`           | end      | output interval [yr]; `nothing`/end: start and end; 0: none |
 | `push_exchange`         | -                        | true     | hand C_frz and the water-side heat to Yelmo (Mirror) |
 
@@ -64,6 +64,14 @@ K24 (`src/k24.jl` describes each option where it is used):
 | `k24_cfrz_off`          | `K24_CFRZ_OFF` (≠ 0)     | false    | hand Yelmo no freeze-on capacity (diagnostic)       |
 | `k24_tau_src`           | `K24_TAU_SRC`            | 0        | thermal memory of the melt source [yr]; 0: off      |
 | `k24_hold`              | `K24_HOLD`               | (empty)  | comma list of pathways to hold (diagnostic)         |
+
+Aguamenti (`src/aguamenti.jl`; its bed type is `k24_kappa`, its cold base `frozen_bed_threshold`):
+
+| field                   | environment variable     | default  |                                                     |
+|:------------------------|:-------------------------|:---------|:----------------------------------------------------|
+| `aguamenti_sliding`     | `AGUAMENTI_SLIDING`      | none     | frictional heat from Yelmo's tau_b (field), or none |
+| `aguamenti_spinup`      | `AGUAMENTI_SPINUP`       | 1        | steady solves at the cold start                     |
+| `aguamenti_h_w`         | `AGUAMENTI_H_W` (=1)     | false    | write Yelmo's H_w (Julia backend's basal BC)        |
 """
 Base.@kwdef struct Settings
     dt_shakti_hours::Float64       = 2.0
@@ -103,6 +111,9 @@ Base.@kwdef struct Settings
     k24_cfrz_off::Bool             = false
     k24_tau_src::Float64           = 0.0
     k24_hold::Set{String}          = Set{String}()
+    aguamenti_sliding::String      = "none"
+    aguamenti_spinup::Int          = 1
+    aguamenti_h_w::Bool            = false
 end
 
 # Field by field, so that settings holding equal sets compare equal
@@ -160,7 +171,10 @@ function settings_from_env()
         k24_freeze_demand     = _env("K24_FREEZE_DEMAND", "0") != "0",
         k24_cfrz_off          = _env("K24_CFRZ_OFF", "0") != "0",
         k24_tau_src           = _env_float("K24_TAU_SRC", "0.0"),
-        k24_hold              = Set{String}(filter(!isempty, strip.(split(_env("K24_HOLD", ""), ",")))))
+        k24_hold              = Set{String}(filter(!isempty, strip.(split(_env("K24_HOLD", ""), ",")))),
+        aguamenti_sliding     = _env("AGUAMENTI_SLIDING", "none"),
+        aguamenti_spinup      = parse(Int, _env("AGUAMENTI_SPINUP", "1")),
+        aguamenti_h_w         = _env("AGUAMENTI_H_W", "0") == "1")
 end
 
 """Error on settings that cannot work; returns `s`."""
@@ -183,6 +197,9 @@ function validate(s::Settings)
         error("K24_FRICTION must be \"cell\", \"faces\" or \"nodes\", got \"$(s.k24_friction)\"")
     issubset(s.k24_hold, ("source", "fric", "qT", "A", "routing", "geom")) ||
         error("K24_HOLD: unknown item in $(s.k24_hold) (source, fric, qT, A, routing, geom)")
+    s.aguamenti_sliding in ("field", "none") ||
+        error("AGUAMENTI_SLIDING must be \"field\" or \"none\", got \"$(s.aguamenti_sliding)\"")
+    s.aguamenti_spinup >= 1 || error("AGUAMENTI_SPINUP must be at least 1, got $(s.aguamenti_spinup)")
     s.k24_cold_absorb === nothing ||
         @warn "K24_COLD_ABSORB assumes Yelmo's removed cap_cold_tol test (yelmo 10634c9): not re-derived"
     return s

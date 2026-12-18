@@ -12,6 +12,14 @@
 #                       freeze-on capacity C_frz (water routed into a cell, which a cold cell
 #                       refreezes) and the dissipation heat Q_diss.
 # The bed type kappa (0 hard, 1 soft) is the driver's: build_hydrology_sim_Aguamenti(yelmo; kappa).
+#
+# Settings (see `Settings`):
+#   aguamenti_sliding  "none" (default): no frictional heat; "field": frictional heat from Yelmo's basal
+#                      stress tau_b, refreshed every step (PrescribedFieldSlidingLaw, as K24's k24_sliding).
+#   aguamenti_spinup   number of steady solves at the cold start (default 1).
+#   aguamenti_h_w      also write Yelmo's basal water H_w, which the Julia backend's basal BC reads as
+#                      "is there water at the bed" (see FastHydrology_to_Yelmo_Aguamenti!). Off by default.
+#   aguamenti_ub_hook  N re-evaluated in every DIVA iteration, on both backends (default on).
 
 """Cold (frozen) base for Aguamenti: T'_b below `settings().frozen_bed_threshold` [K] on grounded ice; none
 when the threshold is `nothing`."""
@@ -42,10 +50,16 @@ function build_hydrology_sim_Aguamenti(yelmo; kappa::AbstractMatrix)
     kappa   = T.(kappa)
 
     grid  = ArrayHydroGrid(Nx, Ny, xlims, ylims; T = T)
+    s     = settings()
+    sliding_law = s.aguamenti_sliding == "field" ? PrescribedFieldSlidingLaw(grid, T.(interior(yelmo.dyn.taub, :, :, 1))) :
+                                                   NoFrictionSlidingLaw()
     model = AguamentiHydroModel(grid, kappa, abs_v_b, A_visc, G, q_T;
-                                i_eb = i_eb, cold = _aguamenti_cold(yelmo), rho_i = RHO_I, L_w = L_ICE)
+                                i_eb = i_eb, cold = _aguamenti_cold(yelmo), rho_i = RHO_I, L_w = L_ICE,
+                                sliding_law = sliding_law)
     state = HydroState(grid, HydroMask(mask), h, b)
-    FastHydrology.update_steady_state!(model, grid, state)
+    for _ in 1:s.aguamenti_spinup
+        FastHydrology.update_steady_state!(model, grid, state)
+    end
     return SteadyStateSimulation(model, grid, state)
 end
 
@@ -58,17 +72,28 @@ function Yelmo_to_FastHydrology_Aguamenti!(sim, yelmo)
         abs_v_b = perYear2perSecond.(interior(yelmo.dyn.uxy_b, :, :, 1)), A_visc = _A_visc(yelmo),
         cold = _aguamenti_cold(yelmo), G = _G(yelmo), q_T = _q_T(yelmo),
         i_eb = perYear2perSecond.(_melt_int(yelmo) .* RHO_I))
+    settings().aguamenti_sliding == "field" && (sim.model.routing.sliding_law.tau_b .= interior(yelmo.dyn.taub, :, :, 1))   # [Pa]
     return nothing
 end
 
 """Copy Aguamenti outputs → Yelmo: N_eff, and C_frz [m/s ice] and Q_diss [W/m^2] for the capacity
 basal BC. C_frz is the water routed into each grounded cell (FastHydrology.freeze_on_capacity! on
 Aguamenti's routing engine, whose psi_out Aguamenti's tape replay has written: cold cells pass no
-water on, the till takes its share). W is not handed over (see FastHydrology_to_Yelmo_Shakti!)."""
+water on, the till takes its share). W is not handed over (see FastHydrology_to_Yelmo_Shakti!), unless
+`aguamenti_h_w` is on: then Yelmo's basal water H_w, which the Julia backend's thermal BC reads as "is
+there water at the bed", is the height of the water layer in wet cells, and Yelmo's full till store
+(yhyd.W_til_max) in temperate cells the till leaves dry but still supplies (soft bed, freeze-on covered
+by the till), so they stay at the pressure-melting point; 0 in cold cells and dry hard-bed cells."""
 function FastHydrology_to_Yelmo_Aguamenti!(yelmo, sim)
     interior(yelmo.dyn.N_eff, :, :, 1) .= sim.state.N
     C_frz = FastHydrology.freeze_on_capacity!(zeros(size(sim.state.N)), sim.model.routing, sim.grid, sim.state)
     _push_exchange!(yelmo; C_frz = C_frz, Q_diss = Array{Float64}(sim.model.Q_diss))
+    if settings().aguamenti_h_w
+        m = sim.model
+        W_til_max = hasproperty(yelmo, :p) && hasproperty(yelmo.p, :yhyd) ? Float64(yelmo.p.yhyd.W_til_max) : 2.0
+        till_fed = (m.regime .== FastHydrology.AGUAMENTI_DRY) .& (m.kappa .> 0) .& (m.freeze_deficit .<= 0)
+        interior(yelmo.thrm.H_w, :, :, 1) .= ifelse.(till_fed, max.(sim.state.W, W_til_max), sim.state.W)
+    end
     return nothing
 end
 
@@ -80,17 +105,30 @@ function couple_step!(::AguamentiHydroModel, sim, yelmo, dt; frozen_bed_threshol
     return nothing
 end
 
-"""Mirror: Fortran Yelmo calls back in every DIVA iteration with the iteration's |u_b| [m/yr] and
-takes N [Pa] back; Aguamenti re-evaluates the flux balance with the routing of this step held
-(FastHydrology.N_from_ub!)."""
+"""Yelmo calls back in every DIVA iteration with the iteration's |u_b| and takes N [Pa] back; Aguamenti
+re-evaluates the flux balance with the routing of this step held (FastHydrology.N_from_ub!). Mirror:
+Fortran Yelmo's callback (`yelmo_set_neff_callback!`, |u_b| [m/yr] on aa-nodes); Julia backend:
+`yelmo.hooks.neff_from_ub` (the staggered u_b, whose magnitude is formed here)."""
 function install_ub_hook!(coupling::CoupledHydrology{<:SteadyStateSimulation{<:AguamentiHydroModel}}, yelmo)
-    (settings().aguamenti_ub_hook && is_mirror(yelmo)) || return nothing
+    settings().aguamenti_ub_hook || return nothing
     sim = coupling.sim
-    Yelmo.yelmo_set_neff_callback!(yelmo, function (N_eff, uxy_b)
-        sim.state.h .= interior(yelmo.tpo.H_ice, :, :, 1)
-        FastHydrology.N_from_ub!(sim.model, sim.grid, sim.state, perYear2perSecond.(uxy_b))
-        N_eff .= sim.state.N
+    if is_mirror(yelmo)
+        Yelmo.yelmo_set_neff_callback!(yelmo, function (N_eff, uxy_b)
+            sim.state.h .= interior(yelmo.tpo.H_ice, :, :, 1)
+            FastHydrology.N_from_ub!(sim.model, sim.grid, sim.state, perYear2perSecond.(uxy_b))
+            N_eff .= sim.state.N
+            return nothing
+        end)
         return nothing
-    end)
+    end
+    yelmo.hooks.neff_from_ub = function (N_eff, ux_b, uy_b)
+        NEFF_CALLS[] += 1
+        uxy_b = yelmo.dyn.uxy_b   # scratch aa field: rebuilt by Yelmo's end-of-step diagnostics
+        Yelmo.calc_magnitude_from_staggered!(uxy_b, ux_b, uy_b, yelmo.tpo.f_ice_dyn)
+        sim.state.h .= interior(yelmo.tpo.H_ice, :, :, 1)
+        FastHydrology.N_from_ub!(sim.model, sim.grid, sim.state, perYear2perSecond.(interior(uxy_b, :, :, 1)))
+        interior(N_eff, :, :, 1) .= sim.state.N
+        return nothing
+    end
     return nothing
 end

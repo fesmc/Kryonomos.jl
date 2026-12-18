@@ -170,6 +170,7 @@ examples/fasthydrology/
   build_libyelmo.sh                   builds Yelmo's Fortran library
   sysimage/                           system image build
   Antarctica_k24_spinup.jl            K24 spin-up driver (work in progress)
+  aguamenti_yelmo_greenland.jl        Aguamenti (or K24) with the Julia backend, warm GRL-16KM start
 ```
 
 A driver builds Yelmo for its domain and hands it to the package:

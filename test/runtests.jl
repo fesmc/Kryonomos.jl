@@ -41,6 +41,14 @@ using Kryonomos: Settings, settings_from_env, validate, dt_shakti_yr, time_end_s
         @test_throws ErrorException validate(Settings(k24_hold = Set(["foo"])))
         @test_throws ErrorException validate(Settings(k24_friction = "edges"))
     end
+    @testset "Aguamenti settings" begin
+        a = withenv(settings_from_env, "AGUAMENTI_SLIDING" => "field", "AGUAMENTI_SPINUP" => "3", "AGUAMENTI_H_W" => "1")
+        @test a.aguamenti_sliding == "field" && a.aguamenti_spinup == 3 && a.aguamenti_h_w
+        d = Settings()
+        @test d.aguamenti_sliding == "none" && d.aguamenti_spinup == 1 && !d.aguamenti_h_w && d.aguamenti_ub_hook
+        @test_throws ErrorException validate(Settings(aguamenti_sliding = "faces"))
+        @test_throws ErrorException validate(Settings(aguamenti_spinup = 0))
+    end
     @testset "namelist editing" begin
         txt = "&yelmo\n restart = 'none'\n dt_min = 0.1\n/\n&ytherm\n method = 'temp'\n/\n"
         t2 = _nml_set(txt, "ytherm", "method", "enth")

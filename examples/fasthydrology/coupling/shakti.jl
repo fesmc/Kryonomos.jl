@@ -274,36 +274,17 @@ end
 (`Shakti.update_frozen_mask!`, thresholds p.T_freeze / p.T_hysteresis). Returns Shakti's summary."""
 function update_frozen_bed!(shakti_sim, yelmo)
     T_prime_b = copyto!(similar(shakti_sim.state.b), Array(interior(yelmo.thrm.T_prime_b, :, :, 1)))
-    r = Shakti.update_frozen_mask!(shakti_sim.state, shakti_sim.p, T_prime_b)
-    n_dry = FREEZE_DRY_DEFICIT ? freeze_dry_deficit!(shakti_sim) : 0
-    # the dry cells just frozen can enclose a new GROUNDED patch
-    n_closed, w_closed = n_dry > 0 ? Shakti.freeze_isolated_water!(shakti_sim.state, shakti_sim.p) : (0, zero(r.discarded_b))
-    return merge(r, (n_dry = n_dry, n_closed = n_closed, discarded_b = r.discarded_b + w_closed))
+    return Shakti.update_frozen_mask!(shakti_sim.state, shakti_sim.p, T_prime_b)
 end
 
 # SHAKTI_HELD_SLOPE_CAP (default 1): Shakti's held_slope_cap (Shakti >= 108a353). A filled cell whose gap the clamp
 # holds at b_min takes the unclamped gap update's Newton slope in its head row; where the bed does not melt that cell
 # must drain to go unfilled, and the slope (~1e7 times its neighbour coupling) let each Picard iteration move its head
 # only mm: AIS-16 (YelmoMirror, 1-day steps), day 43, no convergence in 50 000 iterations. Capped at 1x the row's
-# coupling (faces + ImplicitUpwind Newton terms) it converged in 11. With the cap and FREEZE_DRY_DEFICIT=0 all 365
-# days of the AIS-16 year converge (2026-12-18). Inf turns it off.
+# coupling (faces + ImplicitUpwind Newton terms) it converged in 11, and all 365 days of the AIS-16 year converge
+# (2026-12-18). It replaced FREEZE_DRY_DEFICIT, which froze such cells before the solve (~4.5% of the grounded area;
+# removed, see git history). Inf turns it off.
 const SHAKTI_HELD_SLOPE_CAP = parse(Float64, get(ENV, "SHAKTI_HELD_SLOPE_CAP", "1.0"))
-
-# FREEZE_DRY_DEFICIT (default 0): the workaround before SHAKTI_HELD_SLOPE_CAP. A GROUNDED cell whose gap is at
-# Shakti's floor b_min and whose bed loses heat (G + Q_b - q_T < 0) is frozen too (N = overburden, out of the head
-# solve), so the stalling cell never reaches the solver. It is not small: at day 42 it held ~500 more cells frozen
-# (~4.5% of the GROUNDED area) and the median basal speed was ~8% lower than without it. It thaws through
-# update_frozen_mask! and is frozen again while its heat budget stays negative. Kept for comparison runs.
-const FREEZE_DRY_DEFICIT = get(ENV, "FREEZE_DRY_DEFICIT", "0") == "1"
-
-"""Freeze GROUNDED cells with b <= b_min (to 1e-6 relative) and G + Q_b - q_T < 0. Returns the count."""
-function freeze_dry_deficit!(shakti_sim)
-    s, p = shakti_sim.state, shakti_sim.p
-    sel = (s.mask .== Shakti.GROUNDED) .& (s.b .<= p.b_min * (1 + 1e-6)) .& ((s.G .+ s.Q_b .- s.q_T) .< 0)
-    n = count(sel)
-    n > 0 && Shakti.freeze_cells!(s, p, sel)
-    return n
-end
 
 # Enclosed GROUNDED patches (no LAND/OCEAN cell next to any of their cells: all faces closed, nothing
 # fixes the head, the head system is singular; AIS-16 at FROZEN_BED_THRESHOLD = -0.1 had 18 patches,
